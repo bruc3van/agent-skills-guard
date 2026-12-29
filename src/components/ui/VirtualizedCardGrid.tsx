@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 
 const VIRTUALIZATION_THRESHOLD = 60;
 const OVERSCAN_ROWS = 2;
@@ -73,7 +65,7 @@ export function VirtualizedCardGrid<T>({
     offsetTop: 0,
   });
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 

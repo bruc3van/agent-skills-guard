@@ -56,6 +56,9 @@ describe("VirtualizedCardGrid", () => {
     );
 
     const scrollEl = ref.current!;
+    // 先排空挂载后的一次性 rAF，确保后续断言验证的是持久 resize/scroll 监听器而非初始 rAF
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+
     setContainerMetrics(scrollEl, { width: 1100, height: 600, scrollTop: 0 });
     act(() => {
       window.dispatchEvent(new Event("resize"));
@@ -68,6 +71,7 @@ describe("VirtualizedCardGrid", () => {
       expect(container.querySelectorAll('[aria-hidden="true"]').length).toBe(1);
     });
 
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
     setContainerMetrics(scrollEl, { width: 700, height: 600, scrollTop: 2000 });
     act(() => {
       scrollEl.dispatchEvent(new Event("scroll"));
@@ -94,6 +98,7 @@ describe("VirtualizedCardGrid", () => {
     );
 
     const scrollEl = ref.current!;
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
     setContainerMetrics(scrollEl, { width: 1100, height: 600, scrollTop: 2000 });
     act(() => {
       scrollEl.dispatchEvent(new Event("scroll"));
