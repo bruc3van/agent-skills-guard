@@ -64,9 +64,17 @@ export function useUpdateLocalCliTool() {
       appToast.success(i18n.t("localCli.toast.updateSuccess", { id: tool.id }));
     },
     onError: (err, tool) => {
-      appToast.error(
-        i18n.t("localCli.toast.updateFailed", { id: tool.id, error: errorMessage(err) })
-      );
+      const msg = errorMessage(err);
+      qc.setQueryData(LOCAL_CLI_QUERY_KEY, (old: LocalCliTool[] | undefined) => {
+        if (!old) return old;
+        return old.map((t) =>
+          t.detected_path === tool.detected_path
+            ? { ...t, update_status: "failed", update_log: msg }
+            : t
+        );
+      });
+      void qc.invalidateQueries({ queryKey: LOCAL_CLI_QUERY_KEY });
+      appToast.error(i18n.t("localCli.toast.updateFailed", { id: tool.id, error: msg }));
     },
   });
 }

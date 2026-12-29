@@ -1,13 +1,13 @@
-use crate::models::{GitHubContent, Repository, Skill};
+use crate::models::Skill;
 use crate::services::skill_manager::rename_with_retry;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use zip::ZipArchive;
 
 /// 下载压缩包的安全上限：100 MiB（压缩后大小）
@@ -170,11 +170,37 @@ fn format_archive_download_error(errors: &[(String, String)]) -> String {
     format!("尝试的分支均下载失败: {}", details)
 }
 
+pub enum ArchiveDownloadOutcome {
+    NotModified {
+        extract_dir: PathBuf,
+        branch: String,
+    },
+    Downloaded {
+        extract_dir: PathBuf,
+        commit_sha: String,
+        branch: String,
+        etag: Option<String>,
+    },
+}
+
 impl GitHubService {
     pub fn new() -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+            let token = token.trim();
+            if !token.is_empty() {
+                if let Ok(mut val) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                {
+                    val.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, val);
+                }
+            }
+        }
         Self {
             client: Client::builder()
                 .user_agent("agent-skills-guard")
+                .default_headers(headers)
                 .timeout(std::time::Duration::from_secs(30)) // 30秒超时
                 .connect_timeout(std::time::Duration::from_secs(10)) // 10秒连接超时
                 .build()
@@ -183,230 +209,8 @@ impl GitHubService {
         }
     }
 
-    /// 扫描仓库中的 skills
-    pub async fn scan_repository(&self, repo: &Repository) -> Result<Vec<Skill>> {
-        let (owner, repo_name) = Repository::from_github_url(&repo.url)?;
-        let mut skills = Vec::new();
-
-        // 获取仓库根目录内容
-        let contents = self
-            .fetch_directory_contents(&owner, &repo_name, "")
-            .await?;
-
-        for item in contents {
-            if item.content_type == "dir" {
-                // 检查文件夹是否为 skill（包含 SKILL.md）
-                if self
-                    .is_skill_directory(&owner, &repo_name, &item.path)
-                    .await?
-                {
-                    // 获取 skill 的元数据（name 和 description）
-                    let (name, description) = match self
-                        .fetch_skill_metadata(&owner, &repo_name, &item.path)
-                        .await
-                    {
-                        Ok(metadata) => metadata,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to fetch metadata for {}: {}, using fallback",
-                                item.path,
-                                e
-                            );
-                            (item.name.clone(), None)
-                        }
-                    };
-
-                    // 如果路径为空（在根目录），设置为 "."
-                    let file_path = if item.path.trim().is_empty() {
-                        log::info!("技能 {} 位于仓库根目录，设置 file_path 为 '.'", name);
-                        ".".to_string()
-                    } else {
-                        item.path.clone()
-                    };
-
-                    let mut skill = Skill::new(name, repo.url.clone(), file_path);
-                    skill.description = description;
-                    skills.push(skill);
-                } else if repo.scan_subdirs {
-                    // 递归扫描子目录
-                    let api_calls_remaining = std::sync::atomic::AtomicUsize::new(200);
-                    match self
-                        .scan_directory(
-                            &owner,
-                            &repo_name,
-                            &item.path,
-                            &repo.url,
-                            &api_calls_remaining,
-                        )
-                        .await
-                    {
-                        Ok(mut sub_skills) => skills.append(&mut sub_skills),
-                        Err(e) => log::warn!("Failed to scan subdirectory {}: {}", item.path, e),
-                    }
-                }
-            }
-        }
-
-        Ok(skills)
-    }
-
-    /// 递归扫描目录
-    fn scan_directory<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        path: &'a str,
-        repo_url: &'a str,
-        api_calls_remaining: &'a std::sync::atomic::AtomicUsize,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Skill>>> + Send + 'a>> {
-        Box::pin(async move {
-            if api_calls_remaining.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                log::warn!(
-                    "scan_directory: API 调用次数已达上限，停止扫描 path={}",
-                    path
-                );
-                return Ok(Vec::new());
-            }
-            api_calls_remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-
-            let mut skills = Vec::new();
-            let contents = self.fetch_directory_contents(owner, repo, path).await?;
-
-            for item in contents {
-                if item.content_type == "dir" {
-                    // 检查文件夹是否为 skill（包含 SKILL.md）
-                    if self.is_skill_directory(owner, repo, &item.path).await? {
-                        // 获取 skill 的元数据（name 和 description）
-                        let (name, description) =
-                            match self.fetch_skill_metadata(owner, repo, &item.path).await {
-                                Ok(metadata) => metadata,
-                                Err(e) => {
-                                    log::warn!(
-                                        "Failed to fetch metadata for {}: {}, using fallback",
-                                        item.path,
-                                        e
-                                    );
-                                    (item.name.clone(), None)
-                                }
-                            };
-
-                        // 如果路径为空（在根目录），设置为 "."
-                        let file_path = if item.path.trim().is_empty() {
-                            log::info!("技能 {} 位于仓库根目录，设置 file_path 为 '.'", name);
-                            ".".to_string()
-                        } else {
-                            item.path.clone()
-                        };
-
-                        let mut skill = Skill::new(name, repo_url.to_string(), file_path);
-                        skill.description = description;
-                        skills.push(skill);
-                    } else if path.split('/').count() < 5 {
-                        // 递归扫描（限制深度避免无限递归）
-                        if api_calls_remaining.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                            log::warn!(
-                                "scan_directory: API 调用次数已达上限，跳过子目录 {}",
-                                item.path
-                            );
-                            continue;
-                        }
-                        api_calls_remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                        match self
-                            .scan_directory(owner, repo, &item.path, repo_url, api_calls_remaining)
-                            .await
-                        {
-                            Ok(mut sub_skills) => skills.append(&mut sub_skills),
-                            Err(e) => {
-                                log::warn!("Failed to scan subdirectory {}: {}", item.path, e)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Ok(skills)
-        })
-    }
-
-    /// 获取目录内容
-    async fn fetch_directory_contents(
-        &self,
-        owner: &str,
-        repo: &str,
-        path: &str,
-    ) -> Result<Vec<GitHubContent>> {
-        let url = if path.is_empty() {
-            format!("{}/repos/{}/{}/contents", self.api_base, owner, repo)
-        } else {
-            format!(
-                "{}/repos/{}/{}/contents/{}",
-                self.api_base, owner, repo, path
-            )
-        };
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("网络请求失败，请检查您的网络连接")?;
-
-        let status = response.status();
-
-        // 处理不同的 HTTP 错误
-        if !status.is_success() {
-            match status.as_u16() {
-                403 => {
-                    // 检查是否是 API 限流
-                    if let Some(remaining) = response.headers().get("x-ratelimit-remaining") {
-                        if remaining == "0" {
-                            if let Some(reset) = response.headers().get("x-ratelimit-reset") {
-                                // 将 Unix 时间戳转换为可读格式
-                                if let Ok(reset_str) = reset.to_str() {
-                                    if let Ok(reset_timestamp) = reset_str.parse::<i64>() {
-                                        let now = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_secs()
-                                            as i64;
-                                        let wait_seconds = reset_timestamp - now;
-
-                                        if wait_seconds > 0 {
-                                            let wait_minutes = (wait_seconds + 59) / 60; // 向上取整
-                                            anyhow::bail!("GITHUB_RATE_LIMITED: {}", wait_minutes);
-                                        }
-                                    }
-                                }
-                            }
-                            anyhow::bail!("GITHUB_RATE_LIMITED");
-                        }
-                    }
-                    anyhow::bail!("GITHUB_REPO_FORBIDDEN");
-                }
-                404 => {
-                    anyhow::bail!("GITHUB_REPO_NOT_FOUND: {}/{}", owner, repo);
-                }
-                401 => {
-                    anyhow::bail!("GITHUB_UNAUTHORIZED");
-                }
-                500..=599 => {
-                    anyhow::bail!("GITHUB_SERVER_ERROR");
-                }
-                _ => {
-                    anyhow::bail!("GITHUB_API_ERROR: {}", status);
-                }
-            }
-        }
-
-        let contents: Vec<GitHubContent> = response
-            .json()
-            .await
-            .context("解析 GitHub 响应失败，数据格式可能不正确")?;
-
-        Ok(contents)
-    }
-
-    /// 下载文件内容
+    /// 下载文件内容（测试保留，用于验证流式下载限额）
+    #[cfg(test)]
     pub async fn download_file(&self, download_url: &str) -> Result<Vec<u8>> {
         let response = self
             .client
@@ -436,7 +240,7 @@ impl GitHubService {
             }
         }
 
-        const MAX_FILE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB，SKILL.md 等文件不应超过此限制
+        const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
         let mut response = response;
         if response
             .content_length()
@@ -452,60 +256,6 @@ impl GitHubService {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
-    }
-
-    /// 判断文件夹是否为 skill（包含 SKILL.md）
-    async fn is_skill_directory(&self, owner: &str, repo: &str, path: &str) -> Result<bool> {
-        // 获取文件夹内容
-        match self.fetch_directory_contents(owner, repo, path).await {
-            Ok(contents) => {
-                // 检查是否包含 SKILL.md 文件
-                Ok(contents.iter().any(|item| {
-                    item.content_type == "file" && item.name.to_uppercase() == "SKILL.MD"
-                }))
-            }
-            Err(e) => {
-                log::warn!("Failed to check directory {}: {}", path, e);
-                Ok(false)
-            }
-        }
-    }
-
-    /// 下载并解析 SKILL.md 的 frontmatter
-    pub async fn download_skill_markdown(
-        &self,
-        owner: &str,
-        repo: &str,
-        skill_path: &str,
-    ) -> Result<Vec<u8>> {
-        let default_branch = self.fetch_repository_default_branch(owner, repo).await?;
-        let path = skill_path.replace('\\', "/");
-        let mut last_error = None;
-        for branch in archive_branch_candidates(default_branch.as_deref()) {
-            let mut url = reqwest::Url::parse("https://raw.githubusercontent.com")?;
-            url.path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("INVALID_URL"))?
-                .extend([owner, repo, branch.as_str()])
-                .extend(path.split('/').filter(|s| *s != "." && !s.is_empty()))
-                .push("SKILL.md");
-            match self.download_file(url.as_str()).await {
-                Ok(content) => return Ok(content),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("SKILL_NOT_FOUND")))
-    }
-
-    pub async fn fetch_skill_metadata(
-        &self,
-        owner: &str,
-        repo: &str,
-        skill_path: &str,
-    ) -> Result<(String, Option<String>)> {
-        let content = self
-            .download_skill_markdown(owner, repo, skill_path)
-            .await?;
-        self.parse_skill_frontmatter(std::str::from_utf8(&content)?)
     }
 
     /// 解析 SKILL.md 的 frontmatter
@@ -538,24 +288,6 @@ impl GitHubService {
         Ok((frontmatter.name, frontmatter.description))
     }
 
-    /// 获取目录下的所有文件（不递归）
-    pub async fn get_directory_files(
-        &self,
-        owner: &str,
-        repo: &str,
-        path: &str,
-    ) -> Result<Vec<GitHubContent>> {
-        let contents = self.fetch_directory_contents(owner, repo, path).await?;
-
-        // 只返回文件，过滤掉子目录
-        let files: Vec<GitHubContent> = contents
-            .into_iter()
-            .filter(|item| item.content_type == "file")
-            .collect();
-
-        Ok(files)
-    }
-
     /// 下载仓库压缩包并解压到本地缓存
     /// 返回值：(extract_dir, commit_sha)
     pub async fn download_repository_archive(
@@ -564,43 +296,121 @@ impl GitHubService {
         repo: &str,
         cache_base_dir: &Path,
     ) -> Result<(PathBuf, String)> {
-        // 1. 创建仓库专属缓存目录
-        let repo_cache_dir = cache_base_dir.join(format!("{}_{}", owner, repo));
-        fs::create_dir_all(&repo_cache_dir).context("无法创建缓存目录")?;
+        match self
+            .download_repository_archive_conditional(owner, repo, cache_base_dir, None, None)
+            .await?
+        {
+            ArchiveDownloadOutcome::Downloaded {
+                extract_dir,
+                commit_sha,
+                ..
+            } => Ok((extract_dir, commit_sha)),
+            ArchiveDownloadOutcome::NotModified { extract_dir, .. } => {
+                let commit_sha = self
+                    .extract_commit_sha_from_cache(&extract_dir)
+                    .unwrap_or_default();
+                Ok((extract_dir, commit_sha))
+            }
+        }
+    }
 
-        // 2. 尝试下载压缩包：优先使用 GitHub 返回的默认分支，再回退到常见分支名。
-        let default_branch = self.fetch_repository_default_branch(owner, repo).await?;
-        let branches = archive_branch_candidates(default_branch.as_deref());
+    /// 支持 ETag 条件请求 (`If-None-Match`) 与缓存默认分支的仓库压缩包下载，
+    /// 解压与原子目录切换卸荷到 `spawn_blocking` 线程，避免阻塞 Tokio worker。
+    pub async fn download_repository_archive_conditional(
+        &self,
+        owner: &str,
+        repo: &str,
+        cache_base_dir: &Path,
+        cached_branch: Option<&str>,
+        cached_etag: Option<&str>,
+    ) -> Result<ArchiveDownloadOutcome> {
+        let repo_cache_dir = cache_base_dir.join(format!("{}_{}", owner, repo));
+        let extract_dir = repo_cache_dir.join("extracted");
+        let repo_cache_dir_init = repo_cache_dir.clone();
+        let extract_dir_init = extract_dir.clone();
+        let has_valid_cache = tokio::task::spawn_blocking(move || -> Result<bool> {
+            fs::create_dir_all(&repo_cache_dir_init).context("无法创建缓存目录")?;
+            Ok(extract_dir_init.is_dir()
+                && crate::services::repo_cache::find_repo_root(&extract_dir_init).is_ok()
+                && extract_commit_sha_from_cache_static(&extract_dir_init).is_ok())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("缓存目录探测任务异常退出: {e}"))??;
+
+        let normalized_cached_branch = cached_branch.map(str::trim).filter(|b| !b.is_empty());
+        let used_cached_branch = normalized_cached_branch.is_some();
+        let default_branch = match normalized_cached_branch {
+            Some(b) => Some(b.to_string()),
+            None => self.fetch_repository_default_branch(owner, repo).await?,
+        };
+        let mut branches = archive_branch_candidates(default_branch.as_deref());
         let mut errors = Vec::new();
         let mut response = None;
+        let mut matched_branch = String::new();
+        let mut tried_branches: Vec<String> = Vec::new();
 
-        for branch in branches {
+        // 若缓存的默认分支已失效（全部 404），重新向 GitHub 查询最新默认分支并补试一次
+        let mut refreshed_default_branch = false;
+        let mut idx = 0usize;
+        while idx < branches.len() {
+            let branch = branches[idx].clone();
+            idx += 1;
+            if tried_branches.contains(&branch) {
+                continue;
+            }
+            tried_branches.push(branch.clone());
+
             let url = format!(
                 "{}/repos/{}/{}/zipball/{}",
                 self.api_base, owner, repo, branch
             );
             log::info!("正在尝试下载仓库压缩包 (分支: {}): {}", branch, url);
 
-            match self
+            let mut req = self
                 .client
                 .get(&url)
-                .timeout(std::time::Duration::from_secs(600))
-                .send()
-                .await
-            {
+                .timeout(std::time::Duration::from_secs(600));
+            // 仅在当前请求分支与缓存分支一致且本地缓存完整时附加 ETag
+            if has_valid_cache && normalized_cached_branch == Some(branch.as_str()) {
+                if let Some(etag) = cached_etag.filter(|e| !e.trim().is_empty()) {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+            }
+
+            match req.send().await {
                 Ok(resp) => {
-                    // 检查API限流
-                    if let Err(e) = self.check_rate_limit(&resp) {
-                        return Err(e);
+                    self.check_rate_limit(&resp)?;
+
+                    if resp.status() == reqwest::StatusCode::NOT_MODIFIED && has_valid_cache {
+                        log::info!(
+                            "仓库压缩包未变更 (304 Not Modified)，复用本地缓存: {}",
+                            branch
+                        );
+                        return Ok(ArchiveDownloadOutcome::NotModified {
+                            extract_dir,
+                            branch,
+                        });
                     }
 
                     if resp.status().is_success() {
                         log::info!("成功找到分支: {}", branch);
+                        matched_branch = branch;
                         response = Some(resp);
                         break;
                     } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
                         log::info!("分支 {} 不存在，尝试下一个分支", branch);
                         errors.push((branch, "404 Not Found".to_string()));
+                        if idx >= branches.len() && used_cached_branch && !refreshed_default_branch
+                        {
+                            refreshed_default_branch = true;
+                            if let Ok(Some(fresh)) =
+                                self.fetch_repository_default_branch(owner, repo).await
+                            {
+                                if !tried_branches.contains(&fresh) {
+                                    branches.push(fresh);
+                                }
+                            }
+                        }
                         continue;
                     } else {
                         errors.push((branch, format!("HTTP {}", resp.status())));
@@ -617,8 +427,12 @@ impl GitHubService {
 
         let response =
             response.ok_or_else(|| anyhow::anyhow!(format_archive_download_error(&errors)))?;
+        let response_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
-        // 3. 保存压缩包到本地（先检查大小限制）
         if let Some(content_length) = response.content_length() {
             if content_length > MAX_ARCHIVE_BYTES {
                 return Err(anyhow::anyhow!(
@@ -629,8 +443,20 @@ impl GitHubService {
             }
         }
 
-        // NamedTempFile removes incomplete downloads on every error path.
-        let mut archive_file = tempfile::NamedTempFile::new_in(&repo_cache_dir)?;
+        struct TempArchiveGuard(Option<PathBuf>);
+        impl Drop for TempArchiveGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        let archive_path = repo_cache_dir.join(format!(".archive.tmp-{}", uuid::Uuid::new_v4()));
+        let archive_guard = TempArchiveGuard(Some(archive_path.clone()));
+        let mut archive_file = tokio::fs::File::create(&archive_path)
+            .await
+            .context("创建临时压缩包失败")?;
         let mut response = response;
         let mut downloaded = 0u64;
         loop {
@@ -644,65 +470,75 @@ impl GitHubService {
             if downloaded > MAX_ARCHIVE_BYTES {
                 anyhow::bail!("DOWNLOAD_SIZE_LIMIT");
             }
-            archive_file.write_all(&chunk).context("写入压缩包失败")?;
+            tokio::io::AsyncWriteExt::write_all(&mut archive_file, &chunk)
+                .await
+                .context("写入压缩包失败")?;
         }
-        archive_file.flush()?;
-        let archive_path = archive_file.path().to_path_buf();
+        tokio::io::AsyncWriteExt::flush(&mut archive_file)
+            .await
+            .context("刷新压缩包失败")?;
+        drop(archive_file);
 
-        // 4. 解压到同一文件系统中的唯一临时目录。只有完整解压、预算校验和
-        // commit SHA 提取全部成功后，才替换当前 extracted，避免新旧提交混用。
-        let extract_dir = repo_cache_dir.join("extracted");
-        let prepared_extract_dir =
-            repo_cache_dir.join(format!(".extracted.tmp-{}", uuid::Uuid::new_v4()));
-        let prepare_result = (|| -> Result<String> {
-            self.extract_zip(&archive_path, &prepared_extract_dir)
+        // 解压与原子替换全部属于重同步磁盘 I/O，卸荷到 blocking 线程池
+        let extract_dir_blocking = extract_dir.clone();
+        let repo_cache_dir_blocking = repo_cache_dir.clone();
+        let archive_path_blocking = archive_path.clone();
+        let commit_sha = tokio::task::spawn_blocking(move || -> Result<String> {
+            let prepared_extract_dir =
+                repo_cache_dir_blocking.join(format!(".extracted.tmp-{}", uuid::Uuid::new_v4()));
+            let prepare_result = (|| -> Result<String> {
+                extract_zip_with_limits_static(
+                    &archive_path_blocking,
+                    &prepared_extract_dir,
+                    MAX_ARCHIVE_ENTRIES,
+                    MAX_ARCHIVE_ENTRY_BYTES,
+                    MAX_EXTRACTED_BYTES,
+                )
                 .context("解压缩失败")?;
 
-            let commit_sha = self
-                .extract_commit_sha_from_cache(&prepared_extract_dir)
-                .context("无法提取 commit SHA")?;
+                let commit_sha = extract_commit_sha_from_cache_static(&prepared_extract_dir)
+                    .context("无法提取 commit SHA")?;
 
-            let sha_file = prepared_extract_dir.join(".commit_sha");
-            fs::write(&sha_file, &commit_sha).context("无法写入 commit SHA 元数据文件")?;
-            Ok(commit_sha)
-        })();
+                let sha_file = prepared_extract_dir.join(".commit_sha");
+                fs::write(&sha_file, &commit_sha).context("无法写入 commit SHA 元数据文件")?;
+                Ok(commit_sha)
+            })();
 
-        let commit_sha = match prepare_result {
-            Ok(commit_sha) => commit_sha,
-            Err(error) => {
+            let commit_sha = match prepare_result {
+                Ok(commit_sha) => commit_sha,
+                Err(error) => {
+                    if prepared_extract_dir.exists() {
+                        let _ = fs::remove_dir_all(&prepared_extract_dir);
+                    }
+                    return Err(error);
+                }
+            };
+
+            if let Err(error) =
+                promote_prepared_directory(&prepared_extract_dir, &extract_dir_blocking)
+            {
                 if prepared_extract_dir.exists() {
                     let _ = fs::remove_dir_all(&prepared_extract_dir);
                 }
                 return Err(error);
             }
-        };
+            Ok(commit_sha)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("解压任务异常退出: {e}"))??;
 
-        if let Err(error) = promote_prepared_directory(&prepared_extract_dir, &extract_dir) {
-            if prepared_extract_dir.exists() {
-                let _ = fs::remove_dir_all(&prepared_extract_dir);
-            }
-            return Err(error);
-        }
+        drop(archive_guard);
+        log::info!("解压完成: {:?}, commit SHA: {}", extract_dir, commit_sha);
 
-        log::info!("解压完成: {:?}", extract_dir);
-
-        // 5. commit SHA 仅来自本次下载产生的临时目录，不读取旧缓存元数据。
-        log::info!("提取到 commit SHA: {}", commit_sha);
-
-        Ok((extract_dir, commit_sha))
-    }
-
-    /// 解压zip文件
-    fn extract_zip(&self, archive_path: &Path, extract_dir: &Path) -> Result<()> {
-        self.extract_zip_with_limits(
-            archive_path,
+        Ok(ArchiveDownloadOutcome::Downloaded {
             extract_dir,
-            MAX_ARCHIVE_ENTRIES,
-            MAX_ARCHIVE_ENTRY_BYTES,
-            MAX_EXTRACTED_BYTES,
-        )
+            commit_sha,
+            branch: matched_branch,
+            etag: response_etag,
+        })
     }
 
+    #[cfg(test)]
     fn extract_zip_with_limits(
         &self,
         archive_path: &Path,
@@ -711,77 +547,113 @@ impl GitHubService {
         max_entry_bytes: u64,
         max_total_bytes: u64,
     ) -> Result<()> {
-        let file = File::open(archive_path).context("无法打开压缩包")?;
+        extract_zip_with_limits_static(
+            archive_path,
+            extract_dir,
+            max_entries,
+            max_entry_bytes,
+            max_total_bytes,
+        )
+    }
+}
 
-        let mut archive = ZipArchive::new(file).context("无法读取ZIP文件")?;
-
-        if archive.len() > max_entries {
-            anyhow::bail!(
-                "ZIP条目数量 ({}) 超过安全上限 ({})",
-                archive.len(),
-                max_entries
-            );
-        }
-
-        log::info!("正在解压 {} 个文件...", archive.len());
-
-        let mut total_written = 0u64;
-
-        for i in 0..archive.len() {
-            let mut file = archive
-                .by_index(i)
-                .context(format!("无法读取ZIP条目 {}", i))?;
-
-            // GitHub的zipball会在根目录包含一个 {owner}-{repo}-{commit}/ 的文件夹
-            // 我们需要提取这个路径
-            let outpath = match file.enclosed_name() {
-                Some(path) => {
-                    let candidate = extract_dir.join(path);
-                    if !is_safe_path(&candidate, extract_dir) {
-                        log::warn!("ZIP条目尝试路径遍历，跳过: {}", file.name());
-                        continue;
-                    }
-                    candidate
-                }
-                None => continue,
-            };
-
-            if file.is_dir() {
-                fs::create_dir_all(&outpath).context(format!("无法创建目录: {:?}", outpath))?;
-            } else {
-                if file.size() > max_entry_bytes {
-                    anyhow::bail!(
-                        "ZIP条目声明大小超过安全上限: {} ({} bytes)",
-                        file.name(),
-                        file.size()
-                    );
-                }
-                if total_written.saturating_add(file.size()) > max_total_bytes {
-                    anyhow::bail!("ZIP累计声明大小超过安全上限");
-                }
-
-                if let Some(parent) = outpath.parent() {
-                    fs::create_dir_all(parent).context(format!("无法创建父目录: {:?}", parent))?;
-                }
-
-                let mut outfile =
-                    File::create(&outpath).context(format!("无法创建文件: {:?}", outpath))?;
-
-                let remaining_total = max_total_bytes.saturating_sub(total_written);
-                let entry_budget = max_entry_bytes.min(remaining_total);
-                let entry_name = file.name().to_string();
-                let written = std::io::copy(&mut (&mut file).take(entry_budget + 1), &mut outfile)
-                    .context(format!("无法写入文件: {:?}", outpath))?;
-                if written > entry_budget {
-                    anyhow::bail!("ZIP条目实际解压大小超过安全上限: {}", entry_name);
-                }
-                total_written = total_written.saturating_add(written);
-            }
-        }
-
-        Ok(())
+fn extract_zip_with_limits_static(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<()> {
+    let file = File::open(archive_path).context("无法打开压缩包")?;
+    let mut archive = ZipArchive::new(file).context("无法读取ZIP文件")?;
+    if archive.len() > max_entries {
+        anyhow::bail!(
+            "ZIP条目数量 ({}) 超过安全上限 ({})",
+            archive.len(),
+            max_entries
+        );
     }
 
+    log::info!("正在解压 {} 个文件...", archive.len());
+    let mut total_written = 0u64;
+
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .context(format!("无法读取ZIP条目 {}", i))?;
+        let outpath = match file.enclosed_name() {
+            Some(path) => {
+                let candidate = extract_dir.join(path);
+                if !is_safe_path(&candidate, extract_dir) {
+                    log::warn!("ZIP条目尝试路径遍历，跳过: {}", file.name());
+                    continue;
+                }
+                candidate
+            }
+            None => continue,
+        };
+
+        if file.is_dir() {
+            fs::create_dir_all(&outpath).context(format!("无法创建目录: {:?}", outpath))?;
+        } else {
+            if file.size() > max_entry_bytes {
+                anyhow::bail!(
+                    "ZIP条目声明大小超过安全上限: {} ({} bytes)",
+                    file.name(),
+                    file.size()
+                );
+            }
+            if total_written.saturating_add(file.size()) > max_total_bytes {
+                anyhow::bail!("ZIP累计声明大小超过安全上限");
+            }
+            if let Some(parent) = outpath.parent() {
+                fs::create_dir_all(parent).context(format!("无法创建父目录: {:?}", parent))?;
+            }
+            let mut outfile =
+                File::create(&outpath).context(format!("无法创建文件: {:?}", outpath))?;
+            let remaining_total = max_total_bytes.saturating_sub(total_written);
+            let entry_budget = max_entry_bytes.min(remaining_total);
+            let entry_name = file.name().to_string();
+            let written = std::io::copy(&mut (&mut file).take(entry_budget + 1), &mut outfile)
+                .context(format!("无法写入文件: {:?}", outpath))?;
+            if written > entry_budget {
+                anyhow::bail!("ZIP条目实际解压大小超过安全上限: {}", entry_name);
+            }
+            total_written = total_written.saturating_add(written);
+        }
+    }
+    Ok(())
+}
+
+fn extract_commit_sha_from_cache_static(extract_dir: &Path) -> Result<String> {
+    let sha_file = extract_dir.join(".commit_sha");
+    if sha_file.exists() {
+        if let Ok(content) = fs::read_to_string(&sha_file) {
+            let sha = content.trim().to_string();
+            if !sha.is_empty() {
+                log::info!("从 .commit_sha 元数据文件读取到 SHA: {}", sha);
+                return Ok(sha);
+            }
+        }
+    }
+
+    let entries = fs::read_dir(extract_dir).context("无法读取解压目录")?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(sha) = dir_name.rsplit('-').next() {
+                    if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Ok(sha.to_string());
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("无法从解压目录名中提取 commit SHA")
+}
+
+impl GitHubService {
     async fn fetch_repository_default_branch(
         &self,
         owner: &str,
@@ -802,9 +674,7 @@ impl GitHubService {
             }
         };
 
-        if let Err(e) = self.check_rate_limit(&response) {
-            return Err(e);
-        }
+        self.check_rate_limit(&response)?;
 
         let status = response.status();
         if !status.is_success() {
@@ -955,16 +825,7 @@ impl GitHubService {
 
     /// 找到GitHub zipball解压后的根目录
     fn find_repo_root(&self, extract_dir: &Path) -> Result<PathBuf> {
-        // GitHub zipball解压后会有一个 {owner}-{repo}-{commit}/ 目录
-        // 我们需要找到这个目录
-        for entry in fs::read_dir(extract_dir).context("无法读取解压目录")? {
-            let entry = entry.context("无法读取目录条目")?;
-            if entry.file_type()?.is_dir() {
-                return Ok(entry.path());
-            }
-        }
-
-        Err(anyhow::anyhow!("未找到仓库根目录"))
+        super::repo_cache::find_repo_root(extract_dir)
     }
 
     /// 从解压后的缓存目录中提取 commit SHA
@@ -1105,9 +966,7 @@ impl GitHubService {
         if !status.is_success() {
             match status.as_u16() {
                 403 => {
-                    if let Err(e) = self.check_rate_limit(&response) {
-                        return Err(e);
-                    }
+                    self.check_rate_limit(&response)?;
                     return Err(anyhow::anyhow!("GITHUB_REPO_FORBIDDEN"));
                 }
                 404 => {

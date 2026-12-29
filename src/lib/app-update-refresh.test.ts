@@ -46,7 +46,7 @@ function createMemoryStorage(initial: Record<string, string> = {}): Storage {
 
 async function prefetchSkillQueries(queryClient: QueryClient, calls: string[]) {
   await queryClient.prefetchQuery({
-    queryKey: ["skills"],
+    queryKey: ["skills", "catalog"],
     queryFn: async () => {
       calls.push("skills");
       return [];
@@ -117,8 +117,12 @@ describe("prepareSkillStateForAppUpdate", () => {
       { id: "fresh", linked_tools: ["claude-code"] },
     ]);
     expect(
-      calls.filter((c) => ["agentTools", "installed", "scanResults", "skills"].includes(c)).sort()
-    ).toEqual(["agentTools", "installed", "scanResults", "skills"]);
+      calls
+        .filter((c) => ["agentTools", "getInstalled", "scanResults", "skills"].includes(c))
+        .sort()
+    ).toEqual(["agentTools", "getInstalled", "scanResults", "skills"]);
+    // 不应重复通过 refetchQueries 再次触发 installed 查询
+    expect(calls.filter((c) => c === "installed")).toEqual([]);
   });
 });
 

@@ -28,7 +28,6 @@ pub struct ClaudeCliResult {
 
 pub struct ClaudeCli {
     command: String,
-    env_remove_prefixes: Vec<String>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -36,14 +35,8 @@ impl ClaudeCli {
     pub fn new(command: String) -> Self {
         Self {
             command,
-            env_remove_prefixes: Vec::new(),
             env_vars: Vec::new(),
         }
-    }
-
-    pub fn env_remove_prefix(mut self, prefix: &str) -> Self {
-        self.env_remove_prefixes.push(prefix.to_string());
-        self
     }
 
     pub fn env_var(mut self, key: &str, val: &str) -> Self {
@@ -165,7 +158,14 @@ impl ClaudeCli {
 
     fn build_command_builder(&self, command: &ClaudeCommand) -> CommandBuilder {
         let mut cmd = self.build_base_command_builder(command);
-        apply_env_remove_prefixes(&mut cmd, &self.env_remove_prefixes);
+        // 避免从 Claude Code 终端内启动应用时触发嵌套会话拒绝
+        for (k, _) in std::env::vars_os() {
+            let key = k.to_string_lossy();
+            let upper = key.to_ascii_uppercase();
+            if upper == "CLAUDECODE" || upper.starts_with("CLAUDE_CODE_") {
+                cmd.env_remove(key.as_ref());
+            }
+        }
         for (key, val) in &self.env_vars {
             cmd.env(key, val);
         }
@@ -188,7 +188,7 @@ impl ClaudeCli {
 
             let mut cmd = CommandBuilder::new(resolved);
             cmd.args(command.args.iter());
-            return cmd;
+            cmd
         }
 
         #[cfg(not(windows))]
@@ -211,20 +211,6 @@ fn is_cmd_script(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cmd" | "bat"))
         .unwrap_or(false)
-}
-
-fn apply_env_remove_prefixes(cmd: &mut CommandBuilder, prefixes: &[String]) {
-    if prefixes.is_empty() {
-        return;
-    }
-    for (key, _) in std::env::vars() {
-        if prefixes
-            .iter()
-            .any(|prefix| key.starts_with(prefix.as_str()))
-        {
-            cmd.env_remove(&key);
-        }
-    }
 }
 
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;

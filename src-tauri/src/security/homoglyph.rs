@@ -14,134 +14,6 @@ use crate::models::security::{Finding, FindingMetadata, IssueSeverity, ThreatCat
 
 const ANALYZER_NAME: &str = "homoglyph";
 
-/// 同形字映射表（多种 Unicode 字符 → 拉丁字母）
-///
-/// 包含西里尔字母、希腊字母、拉丁扩展字符等视觉上与拉丁字母几乎相同的字符
-const HOMOGLYPH_TO_LATIN: &[(char, char)] = &[
-    // ── 西里尔字母小写 ──
-    ('\u{0430}', 'a'), // а → a
-    ('\u{0435}', 'e'), // е → e
-    ('\u{043E}', 'o'), // о → o
-    ('\u{0440}', 'p'), // р → p
-    ('\u{0441}', 'c'), // с → c
-    ('\u{0443}', 'y'), // у → y
-    ('\u{0445}', 'x'), // х → x
-    ('\u{0456}', 'i'), // і → i
-    ('\u{0458}', 'j'), // ј → j
-    ('\u{04BB}', 'h'), // һ → h
-    // ── 西里尔字母大写 ──
-    ('\u{0410}', 'A'), // А → A
-    ('\u{0412}', 'B'), // В → B
-    ('\u{0415}', 'E'), // Е → E
-    ('\u{041A}', 'K'), // К → K
-    ('\u{041C}', 'M'), // М → M
-    ('\u{041D}', 'H'), // Н → H
-    ('\u{041E}', 'O'), // О → O
-    ('\u{0420}', 'P'), // Р → P
-    ('\u{0421}', 'C'), // С → C
-    ('\u{0422}', 'T'), // Т → T
-    ('\u{0423}', 'y'), // У → y
-    ('\u{0425}', 'X'), // Х → X
-    ('\u{0406}', 'I'), // І → I
-    ('\u{0408}', 'J'), // Ј → J
-    ('\u{04AE}', 'Y'), // Ү → Y
-    // ── 希腊字母小写 ──
-    ('\u{03B1}', 'a'), // α → a
-    ('\u{03B5}', 'e'), // ε → e
-    ('\u{03B9}', 'i'), // ι → i
-    ('\u{03BA}', 'k'), // κ → k
-    ('\u{03BD}', 'v'), // ν → v
-    ('\u{03BF}', 'o'), // ο → o
-    ('\u{03C1}', 'p'), // ρ → p
-    ('\u{03C3}', 'o'), // σ → o (类似 o)
-    ('\u{03C4}', 't'), // τ → t
-    ('\u{03C5}', 'u'), // υ → u
-    ('\u{03C7}', 'x'), // χ → x
-    // ── 希腊字母大写 ──
-    ('\u{0391}', 'A'), // Α → A
-    ('\u{0392}', 'B'), // Β → B
-    ('\u{0395}', 'E'), // Ε → E
-    ('\u{0396}', 'Z'), // Ζ → Z
-    ('\u{0397}', 'H'), // Η → H
-    ('\u{0399}', 'I'), // Ι → I
-    ('\u{039A}', 'K'), // Κ → K
-    ('\u{039C}', 'M'), // Μ → M
-    ('\u{039D}', 'N'), // Ν → N
-    ('\u{039F}', 'O'), // Ο → O
-    ('\u{03A1}', 'P'), // Ρ → P
-    ('\u{03A4}', 'T'), // Τ → T
-    ('\u{03A5}', 'Y'), // Υ → Y
-    ('\u{03A7}', 'X'), // Χ → X
-    // ── 拉丁扩展字符 ──
-    ('\u{0251}', 'a'), // ɑ → a
-    ('\u{0261}', 'g'), // ɡ → g
-    ('\u{028C}', 'v'), // ʌ → v (类似 v)
-    ('\u{029C}', 'H'), // ʜ → H
-    // ── 数学字母数字符号 ──
-    // 这些字符与拉丁字母视觉完全相同，但用于数学语境
-    ('\u{2100}', 'a'), // ℀ → a (account of)
-    ('\u{2101}', 'a'), // ℁ → a (addressed to the subject)
-    ('\u{2102}', 'C'), // ℂ → C (double-struck capital C)
-    ('\u{210A}', 'g'), // ℊ → g (script small g)
-    ('\u{210B}', 'H'), // ℋ → H (script capital H)
-    ('\u{210D}', 'H'), // ℍ → H (double-struck capital H)
-    ('\u{2110}', 'I'), // ℐ → I (script capital I)
-    ('\u{2112}', 'L'), // ℒ → L (script capital L)
-    ('\u{2113}', 'l'), // ℓ → l (script small l)
-    ('\u{2115}', 'N'), // ℕ → N (double-struck capital N)
-    ('\u{2119}', 'P'), // ℙ → P (double-struck capital P)
-    ('\u{211A}', 'Q'), // ℚ → Q (double-struck capital Q)
-    ('\u{211B}', 'R'), // ℛ → R (script capital R)
-    ('\u{211D}', 'R'), // ℝ → R (double-struck capital R)
-    ('\u{2124}', 'Z'), // ℤ → Z (double-struck capital Z)
-    ('\u{2128}', 'Z'), // ℨ → Z (fraktur capital Z)
-    // ── 全角字符 ──
-    ('\u{FF21}', 'A'), // Ａ → A
-    ('\u{FF22}', 'B'), // Ｂ → B
-    ('\u{FF23}', 'C'), // Ｃ → C
-    ('\u{FF24}', 'D'), // Ｄ → D
-    ('\u{FF25}', 'E'), // Ｅ → E
-    ('\u{FF26}', 'F'), // Ｆ → F
-    ('\u{FF27}', 'G'), // Ｇ → G
-    ('\u{FF28}', 'H'), // Ｈ → H
-    ('\u{FF29}', 'I'), // Ｉ → I
-    ('\u{FF2A}', 'J'), // Ｊ → J
-    ('\u{FF2B}', 'K'), // Ｋ → K
-    ('\u{FF2C}', 'L'), // Ｌ → L
-    ('\u{FF2D}', 'M'), // Ｍ → M
-    ('\u{FF2E}', 'N'), // Ｎ → N
-    ('\u{FF2F}', 'O'), // Ｏ → O
-    ('\u{FF30}', 'P'), // Ｐ → P
-    ('\u{FF31}', 'Q'), // Ｑ → Q
-    ('\u{FF32}', 'R'), // Ｒ → R
-    ('\u{FF33}', 'S'), // Ｓ → S
-    ('\u{FF34}', 'T'), // Ｔ → T
-    ('\u{FF35}', 'U'), // Ｕ → U
-    ('\u{FF36}', 'V'), // Ｖ → V
-    ('\u{FF37}', 'W'), // Ｗ → W
-    ('\u{FF38}', 'X'), // Ｘ → X
-    ('\u{FF39}', 'Y'), // Ｙ → Y
-    ('\u{FF3A}', 'Z'), // Ｚ → Z
-];
-
-/// 零宽字符列表
-const ZERO_WIDTH_CHARS: &[char] = &[
-    '\u{200B}', // ZERO WIDTH SPACE
-    '\u{200C}', // ZERO WIDTH NON-JOINER
-    '\u{200D}', // ZERO WIDTH JOINER
-    '\u{FEFF}', // ZERO WIDTH NO-BREAK SPACE (BOM)
-    '\u{2060}', // WORD JOINER
-    '\u{00AD}', // SOFT HYPHEN
-    '\u{2028}', // LINE SEPARATOR
-    '\u{2029}', // PARAGRAPH SEPARATOR
-    '\u{2064}', // INVISIBLE PLUS
-    '\u{2062}', // INVISIBLE TIMES
-    '\u{2061}', // FUNCTION APPLICATION
-    '\u{2063}', // INVISIBLE SEPARATOR
-    '\u{FE0E}', // VARIATION SELECTOR-15 (文本样式)
-    '\u{FE0F}', // VARIATION SELECTOR-16 (表情样式)
-];
-
 /// 零宽字符密度阈值：每 1000 字符超过此数量则报警
 const ZERO_WIDTH_DENSITY_THRESHOLD: usize = 5;
 
@@ -153,25 +25,172 @@ const CYRILLIC_RATIO_THRESHOLD: f64 = 0.3;
 
 // ── 公共接口 ──
 
-/// 检查内容中的 homoglyph/unicode 隐写
-///
-/// 返回所有检测到的 findings 列表
+#[inline]
+fn homoglyph_to_latin(c: char) -> Option<char> {
+    match c {
+        '\u{0430}' | '\u{03B1}' | '\u{0251}' | '\u{2100}' | '\u{2101}' => Some('a'),
+        '\u{0435}' | '\u{03B5}' => Some('e'),
+        '\u{043E}' | '\u{03BF}' | '\u{03C3}' => Some('o'),
+        '\u{0440}' | '\u{03C1}' => Some('p'),
+        '\u{0441}' => Some('c'),
+        '\u{0443}' | '\u{0423}' => Some('y'),
+        '\u{0445}' | '\u{03C7}' => Some('x'),
+        '\u{0456}' | '\u{03B9}' => Some('i'),
+        '\u{0458}' => Some('j'),
+        '\u{04BB}' => Some('h'),
+        '\u{0410}' | '\u{0391}' | '\u{FF21}' => Some('A'),
+        '\u{0412}' | '\u{0392}' | '\u{FF22}' => Some('B'),
+        '\u{0415}' | '\u{0395}' | '\u{FF25}' => Some('E'),
+        '\u{041A}' | '\u{039A}' | '\u{FF2B}' => Some('K'),
+        '\u{041C}' | '\u{039C}' | '\u{FF2D}' => Some('M'),
+        '\u{041D}' | '\u{0397}' | '\u{029C}' | '\u{210B}' | '\u{210D}' | '\u{FF28}' => Some('H'),
+        '\u{041E}' | '\u{039F}' | '\u{FF2F}' => Some('O'),
+        '\u{0420}' | '\u{03A1}' | '\u{2119}' | '\u{FF30}' => Some('P'),
+        '\u{0421}' | '\u{2102}' | '\u{FF23}' => Some('C'),
+        '\u{0422}' | '\u{03A4}' | '\u{FF34}' => Some('T'),
+        '\u{0425}' | '\u{03A7}' | '\u{FF38}' => Some('X'),
+        '\u{0406}' | '\u{0399}' | '\u{2110}' | '\u{FF29}' => Some('I'),
+        '\u{0408}' | '\u{FF2A}' => Some('J'),
+        '\u{04AE}' | '\u{03A5}' | '\u{FF39}' => Some('Y'),
+        '\u{03BA}' => Some('k'),
+        '\u{03BD}' | '\u{028C}' => Some('v'),
+        '\u{03C4}' => Some('t'),
+        '\u{03C5}' => Some('u'),
+        '\u{0396}' | '\u{2124}' | '\u{2128}' | '\u{FF3A}' => Some('Z'),
+        '\u{039D}' | '\u{2115}' | '\u{FF2E}' => Some('N'),
+        '\u{0261}' | '\u{210A}' => Some('g'),
+        '\u{2112}' | '\u{FF2C}' => Some('L'),
+        '\u{2113}' => Some('l'),
+        '\u{211A}' | '\u{FF31}' => Some('Q'),
+        '\u{211B}' | '\u{211D}' | '\u{FF32}' => Some('R'),
+        '\u{FF24}' => Some('D'),
+        '\u{FF26}' => Some('F'),
+        '\u{FF27}' => Some('G'),
+        '\u{FF33}' => Some('S'),
+        '\u{FF35}' => Some('U'),
+        '\u{FF36}' => Some('V'),
+        '\u{FF37}' => Some('W'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{FEFF}'
+            | '\u{2060}'
+            | '\u{00AD}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{2064}'
+            | '\u{2062}'
+            | '\u{2061}'
+            | '\u{2063}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+    )
+}
+
+#[inline]
+fn is_invisible_control(c: char) -> bool {
+    let cp = c as u32;
+    (cp < 0x20 && cp != 0x0A && cp != 0x0D && cp != 0x09)
+        || cp == 0x7F
+        || (0x80..=0x9F).contains(&cp)
+}
+
+/// 检查内容中的 homoglyph/unicode 隐写（纯 ASCII 快路径 + 非 ASCII 单遍扫描）
 pub fn check(content: &str, file_path: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
 
-    // 1. 检测西里尔字母伪装
-    if let Some(finding) = check_cyrillic_homoglyphs(content, file_path) {
-        findings.push(finding);
+    // 纯 ASCII 文本不可能含同形字或零宽字符，只需 O(N) 字节快扫检测 C0/DEL 控制字节。
+    if content.is_ascii() {
+        let has_invisible = content
+            .as_bytes()
+            .iter()
+            .any(|&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7F);
+        if has_invisible {
+            if let Some(finding) = check_invisible_chars(content, file_path) {
+                findings.push(finding);
+            }
+        }
+        return findings;
     }
 
-    // 2. 检测零宽字符隐写
-    if let Some(finding) = check_zero_width(content, file_path) {
-        findings.push(finding);
+    // 非 ASCII 文本：单遍扫描同时统计同形字、拉丁字母、零宽字符、总字符数与控制字符
+    let mut suspicious_count = 0usize;
+    let mut suspicious_sample: Vec<(char, char)> = Vec::new();
+    let mut latin_count = 0usize;
+    let mut zw_count = 0usize;
+    let mut char_count = 0usize;
+    let mut has_invisible = false;
+
+    for c in content.chars() {
+        char_count += 1;
+        if c.is_ascii() {
+            if c.is_ascii_alphabetic() {
+                latin_count += 1;
+            } else if is_invisible_control(c) {
+                has_invisible = true;
+            }
+            continue;
+        }
+        if let Some(latin) = homoglyph_to_latin(c) {
+            suspicious_count += 1;
+            if suspicious_sample.len() < 10 {
+                suspicious_sample.push((c, latin));
+            }
+        }
+        if is_zero_width(c) {
+            zw_count += 1;
+        }
+        if is_invisible_control(c) {
+            has_invisible = true;
+        }
     }
 
-    // 3. 检测不可见控制字符
-    if let Some(finding) = check_invisible_chars(content, file_path) {
-        findings.push(finding);
+    if suspicious_count >= MIN_CYRILLIC_COUNT && latin_count > 0 {
+        let ratio = suspicious_count as f64 / (latin_count + suspicious_count) as f64;
+        if ratio < CYRILLIC_RATIO_THRESHOLD {
+            let (line_number, snippet) = find_suspicious_char_location(content);
+            let char_display: String = suspicious_sample
+                .iter()
+                .map(|(c, latin)| format!("'{}' (U+{:04X}) → '{}'", c, *c as u32, latin))
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push(make_finding_with_location(
+                "HOMOGLYPH_ATTACK",
+                IssueSeverity::High,
+                "Homoglyph attack detected",
+                format!(
+                    "Found {} character(s) that visually resemble Latin letters. \
+                     This could be used to disguise malicious code or filenames. \
+                     Suspicious characters: {}",
+                    suspicious_count, char_display
+                ),
+                Some(file_path.to_string()),
+                ThreatCategory::Obfuscation,
+                line_number,
+                snippet,
+            ));
+        }
+    }
+
+    let threshold = (char_count.max(1) / 1000).max(1) * ZERO_WIDTH_DENSITY_THRESHOLD;
+    if zw_count > threshold {
+        if let Some(finding) = check_zero_width(content, file_path) {
+            findings.push(finding);
+        }
+    }
+
+    if has_invisible {
+        if let Some(finding) = check_invisible_chars(content, file_path) {
+            findings.push(finding);
+        }
     }
 
     findings
@@ -179,78 +198,11 @@ pub fn check(content: &str, file_path: &str) -> Vec<Finding> {
 
 // ── 内部检测函数 ──
 
-/// 检测西里尔字母伪装拉丁字母
-///
-/// 逻辑：如果文本中混入了多个西里尔字母，且主要由拉丁字母组成，
-/// 则可能是 homoglyph 攻击（如混淆文件名或代码）
-fn check_cyrillic_homoglyphs(content: &str, file_path: &str) -> Option<Finding> {
-    let suspicious_count = content
-        .chars()
-        .filter(|c| HOMOGLYPH_TO_LATIN.iter().any(|(from, _)| c == from))
-        .count();
-
-    // 如果有足够多的同形字字符，检查是否为混入攻击
-    if suspicious_count >= MIN_CYRILLIC_COUNT {
-        // 统计 ASCII 字母数量（主要拉丁文本环境）
-        let latin_count = content.chars().filter(|c| c.is_ascii_alphabetic()).count();
-
-        if latin_count > 0 {
-            let ratio = suspicious_count as f64 / (latin_count + suspicious_count) as f64;
-            // 如果同形字字符占比低于阈值，说明是混入拉丁文本中的攻击
-            if ratio < CYRILLIC_RATIO_THRESHOLD {
-                // 找出第一个可疑字符的位置和上下文
-                let (line_number, snippet) = find_suspicious_char_location(content);
-
-                // 找出具体的可疑字符
-                let suspicious_chars: Vec<char> = content
-                    .chars()
-                    .filter(|c| HOMOGLYPH_TO_LATIN.iter().any(|(from, _)| c == from))
-                    .take(10) // 最多显示 10 个
-                    .collect();
-
-                let char_display: String = suspicious_chars
-                    .iter()
-                    .map(|c| {
-                        let latin = HOMOGLYPH_TO_LATIN
-                            .iter()
-                            .find(|(from, _)| c == from)
-                            .map(|(_, to)| *to)
-                            .unwrap_or('?');
-                        format!("'{}' (U+{:04X}) → '{}'", c, *c as u32, latin)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                return Some(make_finding_with_location(
-                    "HOMOGLYPH_ATTACK",
-                    IssueSeverity::High,
-                    "Homoglyph attack detected",
-                    format!(
-                        "Found {} character(s) that visually resemble Latin letters. \
-                         This could be used to disguise malicious code or filenames. \
-                         Suspicious characters: {}",
-                        suspicious_count, char_display
-                    ),
-                    Some(file_path.to_string()),
-                    ThreatCategory::Obfuscation,
-                    line_number,
-                    snippet,
-                ));
-            }
-        }
-    }
-
-    None
-}
-
 /// 检测零宽字符隐写
 ///
 /// 零宽字符常被用于隐藏秘密信息（隐写术），如在文本中嵌入水印或隐藏指令
 fn check_zero_width(content: &str, file_path: &str) -> Option<Finding> {
-    let zw_count = content
-        .chars()
-        .filter(|c| ZERO_WIDTH_CHARS.contains(&c))
-        .count();
+    let zw_count = content.chars().filter(|&c| is_zero_width(c)).count();
 
     // 计算阈值：每 1000 Unicode 码点允许 ZERO_WIDTH_DENSITY_THRESHOLD 个零宽字符
     // 使用 chars().count() 而非 len()，确保中文/日文等多字节字符不会被夸大
@@ -261,7 +213,7 @@ fn check_zero_width(content: &str, file_path: &str) -> Option<Finding> {
         // 分类零宽字符类型
         let mut char_counts = std::collections::HashMap::new();
         for c in content.chars() {
-            if ZERO_WIDTH_CHARS.contains(&c) {
+            if is_zero_width(c) {
                 *char_counts.entry(c).or_insert(0) += 1;
             }
         }
@@ -317,7 +269,7 @@ fn check_invisible_chars(content: &str, file_path: &str) -> Option<Finding> {
         let cp = c as u32;
         let is_invisible = (cp < 0x20 && cp != 0x0A && cp != 0x0D && cp != 0x09) // 控制字符（除 \n \r \t）
             || cp == 0x7F // DEL
-            || (cp >= 0x80 && cp <= 0x9F); // C1 控制字符
+            || (0x80..=0x9F).contains(&cp); // C1 控制字符
 
         if is_invisible {
             invisible_positions.push((pos, c));
@@ -396,22 +348,21 @@ fn find_first_match_location(
 
 /// 查找第一个可疑同形字字符的位置（行号和代码片段）
 fn find_suspicious_char_location(content: &str) -> (Option<usize>, Option<String>) {
-    find_first_match_location(content, |c| {
-        HOMOGLYPH_TO_LATIN.iter().any(|(from, _)| c == *from)
-    })
+    find_first_match_location(content, |c| homoglyph_to_latin(c).is_some())
 }
 
 /// 查找第一个零宽字符的位置（行号和代码片段）
 fn find_zero_width_location(content: &str) -> (Option<usize>, Option<String>) {
-    find_first_match_location(content, |c| ZERO_WIDTH_CHARS.contains(&c))
+    find_first_match_location(content, is_zero_width)
 }
 
 /// 查找第一个不可见字符的位置（行号和代码片段）
 fn find_invisible_char_location(content: &str) -> (Option<usize>, Option<String>) {
-    find_first_match_location(content, |c| c.is_control() && !c.is_ascii_whitespace())
+    find_first_match_location(content, is_invisible_control)
 }
 
 /// 创建带位置信息的 Finding 实例
+#[allow(clippy::too_many_arguments)]
 fn make_finding_with_location(
     rule_id: &str,
     severity: IssueSeverity,

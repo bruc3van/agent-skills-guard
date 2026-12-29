@@ -201,15 +201,3 @@ mod tests {
         );
     }
 }
-
-/// GitHub API 响应 - 目录内容
-#[derive(Debug, Clone, Deserialize)]
-pub struct GitHubContent {
-    pub name: String,
-    pub path: String,
-    #[serde(rename = "type")]
-    pub content_type: String,
-    pub download_url: Option<String>,
-    pub sha: String,
-    pub size: u64,
-}

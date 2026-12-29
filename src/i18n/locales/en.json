@@ -69,10 +69,6 @@
     "TASK_JOIN_ERROR": "Internal task execution error",
     "CLI_COMMAND_FAILED": "Command execution failed"
   },
-  "header": {
-    "title": "AGENT SKILLS GUARD",
-    "subtitle": "SECURE_SKILL_MANAGEMENT_PROTOCOL"
-  },
   "nav": {
     "overview": "OVERVIEW",
     "marketplace": "MARKET",
@@ -82,7 +78,11 @@
     "settings": "SETTINGS"
   },
   "sidebar": {
-    "busy": "Operation in progress"
+    "busy": "Operation in progress",
+    "tasksRunning": "{{count}} background task(s) running",
+    "tasksCompleted": "{{count}} task(s) finished",
+    "clearTasks": "Clear finished",
+    "tasksFailed": "{{count}} background task(s) failed"
   },
   "market": {
     "search": "SEARCH_SKILLS_PLUGINS...",
@@ -105,6 +105,10 @@
       "all": "ALL ({{count}})",
       "skills": "SKILLS ({{count}})",
       "plugins": "PLUGINS ({{count}})"
+    },
+    "views": {
+      "browse": "Browse",
+      "sources": "Sources"
     }
   },
   "installed": {
@@ -137,6 +141,7 @@
     "empty": {
       "all": "NO_INSTALLED_ITEMS",
       "noResults": "No items found containing \"{{query}}\"",
+      "noItemsInFilter": "No items match current filters",
       "noUpdates": "No updatable items match the current filters",
       "clearFilters": "CLEAR_FILTERS"
     },
@@ -167,18 +172,15 @@
       "removeMarketplace": "Removing marketplace: {{name}}"
     }
   },
-  "footer": {
-    "version": "v",
-    "status": "SYSTEM_STATUS:",
-    "operational": "OPERATIONAL"
-  },
   "common": {
     "delete": "DELETE",
     "cancel": "Cancel",
     "confirm": "Confirm",
     "local": "Local",
     "unknown": "Unknown",
-    "pageLoading": "Loading..."
+    "pageLoading": "Loading...",
+    "selectOption": "Select an option",
+    "close": "Close"
   },
   "error_boundary": {
     "title": "Something went wrong",
@@ -186,18 +188,9 @@
     "details": "Error details",
     "retry": "Retry"
   },
-  "scan": {
-    "initializing": "INITIALIZING_SKILL_SCANNER...",
-    "complete": "SCAN_COMPLETE: {{count}} SKILLS_DETECTED",
-    "noSkills": "SCAN_COMPLETE: NO_LOCAL_SKILLS_FOUND",
-    "error": "SCAN_ERROR: INITIALIZATION_FAILED"
-  },
   "skills": {
-    "title": "SKILL_DATABASE",
-    "totalEntries": "TOTAL_ENTRIES",
     "all": "ALL",
     "installed": "INSTALLED",
-    "available": "AVAILABLE",
     "loading": "LOADING_SKILLS_DATABASE",
     "install": "INSTALL",
     "installToOther": "ADD",
@@ -207,68 +200,22 @@
       "unknown": "Unknown"
     },
     "uninstallAll": "ALL",
-    "uninstallPath": "UNINSTALL_THIS_PATH",
     "installing": "INSTALLING",
     "uninstalling": "UNINSTALLING",
     "scanning": "SCANNING",
-    "delete": "DELETE",
     "update": "UPDATE",
-    "deleting": "DELETING",
-    "deleteRecord": "DELETE_RECORD",
     "installedPaths": "INSTALLED_PATHS",
-    "openFolder": "OPEN_FOLDER",
     "empty": "[ EMPTY ]",
-    "noSkillsFound": "NO_SKILLS_FOUND",
-    "navigateToRepo": "Navigate to Repositories to scan repositories",
     "noDescription": "[NO_DESCRIPTION_PROVIDED]",
     "repo": "REPO:",
     "path": "PATH:",
-    "collapseDetails": "COLLAPSE_DETAILS",
-    "expandDetails": "EXPAND_DETAILS",
-    "fullRepository": "FULL_REPOSITORY",
-    "version": "VERSION",
-    "author": "AUTHOR",
-    "localPath": "LOCAL_PATH",
-    "securityAnalysis": "SECURITY_ANALYSIS:",
     "securityScore": "SECURITY_SCORE:",
-    "score": "SCORE",
-    "secure": "SECURE",
-    "lowRisk": "LOWRISK",
-    "medRisk": "MEDRISK",
-    "highRisk": "HIGHRISK",
-    "notScanned": "NOT_SCANNED",
     "badge": "SKILL",
-    "viewSecurityReport": "View full security report in Overview",
-    "safe": "[SAFE]",
-    "lowRiskLabel": "[LOW_RISK]",
-    "mediumRiskLabel": "[MEDIUM_RISK]",
-    "highRiskInstallNotRecommended": "[HIGH_RISK - INSTALLATION_NOT_RECOMMENDED]",
-    "securityIssuesDetected": "SECURITY_ISSUES_DETECTED:",
-    "installedAt": "INSTALLED_AT",
-    "securityWarning": "SECURITY_WARNING",
-    "highRiskSkillDetected": "HIGH_RISK_SKILL_DETECTED",
-    "criticalRisk": "[CRITICAL_RISK]",
-    "elevatedRisk": "[ELEVATED_RISK]",
-    "detectedIssues": "DETECTED_ISSUES:",
-    "moreIssues": "MORE_ISSUES",
-    "installWarning": "Installing this skill may compromise system security. Verify source authenticity before proceeding.",
-    "abort": "ABORT",
     "cancel": "Cancel",
-    "proceedAnyway": "PROCEED_ANYWAY",
     "marketplace": {
-      "found": "FOUND_{{count}}_SKILLS",
       "search": "SEARCH_SKILLS...",
-      "hideInstalled": "HIDE_INSTALLED",
-      "clearFilters": "CLEAR_FILTERS",
-      "noResults": "No skills found containing \"{{query}}\"",
-      "noSkillsInFilter": "No skills match current filters",
-      "noSkillsYet": "MARKETPLACE_IS_EMPTY",
-      "scanningRepositories": "Scanning repositories in background, please wait...",
-      "goToRepositories": "GO_TO_REPOSITORIES",
       "localRepo": "LOCAL",
-      "allRepos": "ALL",
       "allSources": "ALL_SOURCES",
-      "allTypes": "ALL_TYPES",
       "install": {
         "scanResult": "Security Scan Result",
         "preparingInstall": "Preparing to install",
@@ -289,17 +236,12 @@
         "partialScanTitle": "Some files were not fully scanned",
         "partialScanDescription": "The following files were not completely scanned. If you trust the source, you can proceed cautiously, but cleaning these files and retrying is still recommended.",
         "partialScanUnknown": "Some files were truncated or skipped during scanning",
-        "preparationFailed": "Installation preparation failed"
+        "syncToOtherTools": "Also sync to other coding tools (optional)"
       }
     },
     "installedPage": {
-      "count": "INSTALLED_{{count}}_SKILLS",
       "search": "SEARCH_INSTALLED_SKILLS...",
-      "clearSearch": "CLEAR_SEARCH",
-      "noResults": "No skills found containing \"{{query}}\"",
       "empty": "NO_INSTALLED_SKILLS_YET",
-      "scanLocal": "SCAN_LOCAL",
-      "scanning": "SCANNING...",
       "scanCompleted": "SCAN_COMPLETE: {{count}} SKILLS_FOUND",
       "scanFailed": "SCAN_FAILED: {{error}}",
       "checkUpdates": "CHECK_UPDATES",
@@ -307,7 +249,6 @@
       "updatesFound": "{{count}} UPDATES_AVAILABLE",
       "noUpdates": "ALL_SKILLS_UP_TO_DATE",
       "checkUpdatesFailed": "CHECK_UPDATES_FAILED: {{error}}",
-      "updateAvailable": "UPDATE_AVAILABLE",
       "preparingUpdate": "Preparing Update",
       "securityChecking": "Security Check...",
       "applyingUpdate": "Applying Update...",
@@ -340,21 +281,16 @@
     "folder": {
       "opened": "FOLDER_OPENED",
       "openFailed": "OPEN_FOLDER_FAILED: {{error}}",
-      "notFound": "Cannot find {{target}} path",
       "skillPathNotFound": "Cannot find skill path",
       "pluginPathNotFound": "Cannot find plugin path"
     },
     "pathSelection": {
       "selectPath": "Select Installation Path",
-      "selectInstallPath": "Select Installation Location",
-      "selectPathDescription": "Please select installation location for {{skillName}}",
       "userDirectory": "User Directory (Default)",
       "recentPaths": "Recent Paths",
       "recent": "Recent",
       "customPath": "Choose Custom Path...",
-      "selecting": "Selecting...",
-      "confirm": "Confirm Install",
-      "cancel": "Cancel"
+      "selecting": "Selecting..."
     },
     "toast": {
       "installed": "[SUCCESS] SKILL_INSTALLED",
@@ -362,35 +298,23 @@
       "installFailed": "[ERROR] INSTALL_FAILED",
       "uninstalled": "[SUCCESS] SKILL_UNINSTALLED",
       "uninstallFailed": "[ERROR] UNINSTALL_FAILED",
-      "deleted": "[SUCCESS] RECORD_DELETED",
-      "deleteFailed": "[ERROR] DELETE_FAILED",
       "updateSuccess": "[SUCCESS] SKILL_UPDATED",
       "updateFailed": "[ERROR] UPDATE_FAILED"
     }
   },
   "plugins": {
-    "title": "PLUGIN_MARKETPLACE",
-    "loading": "LOADING_PLUGINS",
     "search": "SEARCH_PLUGINS...",
-    "hideInstalled": "HIDE_INSTALLED",
-    "clearFilters": "CLEAR_FILTERS",
-    "noPlugins": "NO_PLUGINS_FOUND",
-    "installed": "INSTALLED",
     "unsupported": "MANUAL_INSTALL_REQUIRED",
     "install": "INSTALL",
     "installing": "INSTALLING",
     "uninstall": "UNINSTALL",
     "uninstalling": "UNINSTALLING",
     "badge": "PLUGIN",
-    "scanning": "SCANNING",
     "noDescription": "[NO_DESCRIPTION_PROVIDED]",
     "marketplace": "MARKETPLACE",
     "repo": "REPO:",
-    "version": "VERSION",
-    "installedVersion": "INSTALLED_VERSION",
     "updates": {
       "check": "CHECK_UPDATES",
-      "checking": "CHECKING_UPDATES...",
       "checked": "UPDATES_CHECKED ({{count}} available)",
       "checkFailed": "CHECK_UPDATES_FAILED: {{error}}",
       "available": "UPDATE_AVAILABLE {{version}}",
@@ -404,7 +328,6 @@
     "marketplaces": {
       "updates": {
         "check": "CHECK_UPDATES",
-        "checking": "CHECKING_UPDATES...",
         "checked": "UPDATES_CHECKED ({{count}} available)",
         "checkFailed": "CHECK_UPDATES_FAILED: {{error}}",
         "available": "UPDATE_AVAILABLE {{version}}",
@@ -414,20 +337,6 @@
         "updateFailed": "UPDATE_FAILED",
         "updateFailedWithError": "UPDATE_FAILED: {{error}}"
       }
-    },
-    "installDialog": {
-      "scanResult": "Security Scan Result",
-      "preparingInstall": "Preparing to install",
-      "securityScore": "Security Score",
-      "issuesDetected": "Issues Detected",
-      "critical": "Critical",
-      "highRisk": "High Risk",
-      "mediumRisk": "Medium Risk",
-      "cancel": "Cancel",
-      "confirmInstall": "Confirm Install",
-      "installAnyway": "Install Anyway",
-      "warningTitle": "Strongly Recommended NOT to Install This Plugin!",
-      "warningMessage": "Severe security threats detected that may harm your system or data."
     },
     "scanPrompt": {
       "title": "Installation complete — run a security scan?",
@@ -456,9 +365,7 @@
     "confirmRemoveMessage": "Remove Marketplace \"{{name}}\"? Installed plugins will be uninstalled ({{count}}).",
     "toast": {
       "installed": "[SUCCESS] PLUGIN_INSTALLED",
-      "scanHint": "[INFO] Run a security scan from Overview after installation",
       "installFailed": "[ERROR] INSTALL_FAILED",
-      "scanFailed": "[ERROR] SCAN_FAILED",
       "uninstalled": "[SUCCESS] PLUGIN_UNINSTALLED",
       "uninstallFailed": "[ERROR] UNINSTALL_FAILED",
       "marketplaceRemoved": "[SUCCESS] MARKETPLACE_REMOVED ({{count}} plugins deleted)",
@@ -476,16 +383,7 @@
       "addFeatured": "Adding featured marketplace...",
       "addRepository": "Adding repository...",
       "prepareSkill": "Preparing skill install: {{name}}",
-      "installSkill": "Installing skill: {{name}}",
-      "refreshingFeaturedMarketplaces": "Refreshing featured marketplaces...",
-      "refreshingFeaturedRepositories": "Refreshing featured repositories...",
-      "refreshingRepositoryCache": "Refreshing repository cache...",
-      "scanningRepository": "Scanning repository...",
-      "deletingRepository": "Deleting repository...",
-      "addingFeaturedMarketplace": "Adding featured marketplace...",
-      "addingRepository": "Adding repository...",
-      "preparingInstall": "Preparing skill install...",
-      "installingSkill": "Installing skill..."
+      "installSkill": "Installing skill: {{name}}"
     },
     "tabs": {
       "featuredMarketplaces": "FEATURED_MARKETPLACES",
@@ -510,7 +408,6 @@
     "confirmAdd": "CONFIRM_ADD",
     "adding": "ADDING...",
     "loading": "Loading_Repositories...",
-    "enabled": "ENABLED",
     "url": "URL:",
     "lastScan": "LAST_SCAN:",
     "scan": "Quick Scan",
@@ -527,19 +424,12 @@
       "statusCached": "CACHED",
       "statusUncached": "UNCACHED",
       "refresh": "REFRESH_CACHE",
-      "refreshing": "REFRESHING",
-      "refreshTooltip": "Refresh cache (re-download)",
       "clear": "CLEAR_CACHE",
-      "clearTooltip": "Clear local cache",
-      "confirmClear": "Are you sure you want to clear the cache for this repository? Next scan will re-download.",
-      "confirmRefresh": "Are you sure you want to refresh the cache? Will re-download latest repository content.",
       "cleared": "CACHE_CLEARED",
       "refreshed": "CACHE_REFRESHED, found {{count}} skills",
-      "clearFailed": "CLEAR_FAILED: {{error}}",
       "refreshFailed": "REFRESH_FAILED: {{error}}",
       "clearAll": "CLEAR_ALL_CACHES",
       "clearing": "CLEARING...",
-      "confirmClearAll": "Are you sure you want to clear all repository caches? This will delete all cached repository files but preserve repository records.",
       "clearedAll": "Successfully cleared {{cleared}} caches, {{failed}} failed, freed {{size}}",
       "clearAllFailed": "CLEAR_ALL_FAILED: {{error}}"
     },
@@ -575,26 +465,12 @@
       "viewMarketplace": "GO_TO_MARKETPLACE"
     }
   },
-  "language": {
-    "zh": "中",
-    "en": "EN",
-    "switchTitle": "Switch Language"
-  },
   "security": {
-    "dashboard": {
-      "title": "Security Scanner Dashboard",
-      "scanButton": "Scan All Skills",
-      "scanning": "Scanning...",
-      "loading": "Loading...",
-      "noResults": "No scan results yet. Click 'Scan All Skills' to start.",
-      "resultsCount": "Skills Scanned",
-      "scanSuccess": "Successfully scanned {{count}} Skills",
-      "scanError": "Scan failed, please try again"
+    "kinds": {
+      "security": "Security",
+      "auditability": "Auditability",
+      "structure": "Structure"
     },
-    "filterByLevel": "Risk Level",
-    "sortBy": "Sort By",
-    "search": "Search Skills...",
-    "noResults": "No scan results found",
     "levels": {
       "all": "All",
       "critical": "Critical",
@@ -602,20 +478,6 @@
       "medium": "Medium Risk",
       "low": "Low Risk",
       "safe": "Safe"
-    },
-    "sort": {
-      "score": "By Score",
-      "name": "By Name",
-      "time": "By Scan Time"
-    },
-    "table": {
-      "skillName": "Skill Name",
-      "score": "Security Score",
-      "level": "Risk Level",
-      "issues": "Issues",
-      "lastScan": "Last Scan",
-      "actions": "Actions",
-      "viewDetails": "View Details"
     },
     "detail": {
       "scanTime": "Scan Time",
@@ -646,11 +508,8 @@
   },
   "overview": {
     "title": "SYSTEM_OVERVIEW",
-    "subtitle": "Managing {{count}} skills securely",
+    "rescan": "Rescan",
     "section": {
-      "statistics": "STATISTICS",
-      "scanStatus": "SCAN_STATUS",
-      "riskDistribution": "RISK_DISTRIBUTION",
       "issueDetails": "ISSUE_DETAILS"
     },
     "statistics": {
@@ -662,14 +521,10 @@
     },
     "scanStatus": {
       "lastScan": "Last scan",
-      "scanned": "Scanned",
-      "of": "/",
-      "skills": "skills",
       "items": "items",
       "files": "files",
       "scanAll": "Scan all",
       "scanContinue": "Continue scan",
-      "preparing": "Preparing scan (counting files)",
       "scanning": "Scanning",
       "scanningWithProgress": "Scanning {{scanned}}/{{total}} {{label}}...",
       "completed": "Scan complete — {{count}} issues found",
@@ -677,9 +532,7 @@
       "never": "Never scanned"
     },
     "scan": {
-      "localSkillsFound": "FOUND {{count}} LOCAL_SKILLS",
       "localSkillsFailed": "LOCAL_SCAN_FAILED: {{error}}",
-      "completed": "SECURITY_SCAN_COMPLETE: {{count}} SKILLS_SCANNED",
       "partialCompleted": "Scan partially completed: {{scannedCount}} skills and {{scannedPluginsCount}} plugins scanned, with {{failedSkillsCount}} skills and {{failedPluginsCount}} plugins failed",
       "failed": "SECURITY_SCAN_FAILED: {{error}}",
       "allCompleted": "SCAN_COMPLETE: {{localCount}} LOCAL_SKILLS_FOUND, PLUGINS {{pluginCount}}, {{scannedCount}} SKILLS_SCANNED, {{scannedPluginsCount}} PLUGINS_SCANNED"
@@ -700,23 +553,15 @@
       "showing": " {{count}} SKILLS",
       "found": "{{count}} ISSUES_FOUND: {{breakdown}}",
       "clearFilters": "CLEAR_FILTERS",
-      "viewDetails": "VIEW_DETAILS",
       "viewFullReport": "VIEW_FULL_REPORT",
       "noIssues": "EXCELLENT! ALL_SKILLS_ARE_SAFE",
       "skillSafe": "This skill is safe",
-      "noCriticalIssues": "Great! No critical risk skills",
-      "noHighRiskIssues": "Great! No high risk skills",
-      "noMediumIssues": "Good! No medium risk skills",
       "noSevereIssues": "Great! No severe risk skills",
       "noMidHighIssues": "Good! No mid-high risk skills",
       "noSafeSkills": "No safe or low-risk skills found",
-      "lastScanned": "LAST_SCANNED: {{time}}",
       "openDirectory": "OPEN_DIR",
       "uninstall": "UNINSTALL",
-      "confirmUninstall": "CONFIRM_UNINSTALL_SKILL?",
       "issueCount": "{{count}} {{level}}",
-      "expand": "EXPAND",
-      "collapse": "COLLAPSE",
       "lineNumber": "(Line {{line}})"
     }
   },
@@ -751,9 +596,7 @@
     }
   },
   "settings": {
-    "title": "APPLICATION_SETTINGS",
     "language": {
-      "title": "LANGUAGE",
       "label": "INTERFACE_LANGUAGE",
       "description": "Switch the UI language. Changes apply immediately."
     },
@@ -764,7 +607,6 @@
       "updates": "CHECK_UPDATES"
     },
     "reset": {
-      "title": "RESET",
       "label": "Reset local data",
       "description": "Clears app settings, caches, and local database (does not delete your installed skill files). The app will restart.",
       "button": "Reset",
@@ -780,22 +622,18 @@
       "title": "PREFERENCES",
       "scanPrompt": {
         "title": "Show scan prompt after installation",
-        "description": "After a plugin is installed, show a dialog that guides you to Overview for a one-click security scan.",
-        "enabled": "Enabled",
-        "disabled": "Disabled"
+        "description": "After a plugin is installed, show a dialog that guides you to Overview for a one-click security scan."
       },
       "scanConcurrency": {
         "title": "Parallel scan slots",
         "description": "Number of plugins/skills scanned at the same time (1-{{max}}, default {{default}}).",
         "decrease": "Decrease parallel scan slots",
         "increase": "Increase parallel scan slots"
-      },
-      "comingSoon": "More settings coming soon..."
+      }
     }
   },
   "localCli": {
     "title": "CLI_MANAGEMENT",
-    "subtitle": "{{total}} managed CLI tools · {{updates}} updates available",
     "loading": "Discovering local CLI tools...",
     "rescan": "RESCAN",
     "checkUpdates": "CHECK_UPDATES",
@@ -829,10 +667,12 @@
       "bulkUpdating": "Updating {{done}}/{{total}}",
       "bulkAllSuccess": "Bulk update complete: all {{success}} items updated",
       "bulkSummary": "Bulk update complete: {{success}} succeeded, {{failed}} failed",
-      "bulkFailedItems": "Failed: {{names}}"
+      "bulkFailedItems": "Failed: {{names}}",
+      "bulkErrorSummary": "{{count}} tool(s) failed to update"
     },
     "empty": {
       "noResults": "No tools found for \"{{query}}\"",
+      "noItemsInFilter": "No tools match current filters",
       "noUpdates": "No updates available",
       "all": "No local CLI tools detected",
       "clearFilters": "Clear filters"
@@ -850,7 +690,9 @@
       "notChecked": "Never",
       "bundledTools": "bundled tools",
       "checkAndUpdate": "Check & update",
-      "checkFailed": "Update check failed: {{error}}"
+      "checkFailed": "Update check failed: {{error}}",
+      "retryUpdate": "Retry",
+      "nativeSelfUpdateHint": "Runs the tool built-in self-updater"
     },
     "busy": {
       "updating": "Updating {{name}}...",
@@ -895,7 +737,9 @@
   },
   "install_path": {
     "custom_path_label": "Custom path:",
-    "custom": "Custom"
+    "custom": "Custom",
+    "change_path": "Change path",
+    "hide_options": "Hide options"
   },
   "installed_skills": {
     "all_tools": "All Tools",
@@ -910,6 +754,16 @@
     "sync_removed": "Sync removed",
     "sync_success": "Sync successful",
     "operation_failed": "Operation failed: {{error}}",
-    "project_install_paths": "Project install paths ({{count}})"
+    "project_install_paths": "Project install paths ({{count}})",
+    "select_mode": "Select",
+    "exit_select_mode": "Done",
+    "selected_count": "{{count}} selected",
+    "select_all": "Select all",
+    "clear_selection": "Clear",
+    "bulk_uninstall": "Uninstall selected",
+    "bulk_sync_selected": "Sync {{count}} selected skill(s)",
+    "bulk_uninstall_selected": "Uninstall {{count}} selected skill(s)",
+    "bulk_uninstall_title": "Uninstall {{count}} selected skill(s)?",
+    "bulk_uninstall_desc": "This will remove all installed copies and tool links for the {{count}} selected skill(s)."
   }
 }

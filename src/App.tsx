@@ -9,7 +9,7 @@ import { getPlatform, type Platform } from "./lib/platform";
 import { api } from "./lib/api";
 import { appToast } from "./lib/toast";
 import { reconcileSkillStateOnAppStartup } from "./lib/app-update-refresh";
-import appIconUrl from "../app-icon.png";
+import appIconUrl from "../app-icon.svg";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import {
@@ -23,10 +23,25 @@ import {
 } from "./components/ui/alert-dialog";
 import type { TabType } from "./types";
 import { pluginsCachedQueryKey } from "./hooks/usePlugins";
-import { useNavigationProtection } from "./hooks/useNavigationProtection";
+import {
+  INSTALLED_SKILLS_QUERY_KEY,
+  SCAN_RESULTS_QUERY_KEY,
+  SKILLS_CATALOG_QUERY_KEY,
+} from "./hooks/useSkills";
+import { TaskQueueProvider } from "./contexts/TaskQueueContext";
+import { useBackendEvents } from "./hooks/useBackendEvents";
+import { useGlobalShortcuts } from "./hooks/useGlobalShortcuts";
 
-const reactQueryClient = new QueryClient();
-type MarketplacePreset = { marketplaceName?: string } | null;
+const reactQueryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60_000,
+      gcTime: 10 * 60_000,
+      refetchOnWindowFocus: false,
+      retry: 1,
+    },
+  },
+});
 
 declare const __APP_VERSION__: string;
 
@@ -41,13 +56,12 @@ const InstalledSkillsPage = lazy(() =>
     default: module.InstalledSkillsPage,
   }))
 );
-const RepositoriesPage = lazy(() =>
-  import("./components/RepositoriesPage").then((module) => ({ default: module.RepositoriesPage }))
-);
 const SettingsPage = lazy(() =>
   import("./components/SettingsPage").then((module) => ({ default: module.SettingsPage }))
 );
-import { LocalCliPage } from "./components/LocalCliPage";
+const LocalCliPage = lazy(() =>
+  import("./components/LocalCliPage").then((module) => ({ default: module.LocalCliPage }))
+);
 
 const ONBOARDING_IMPORT_FEATURED_KEY = "asguard.onboarding.importFeatured.v1";
 import { isThrottleDue, markThrottleCompleted } from "./lib/rateLimit";
@@ -70,11 +84,14 @@ function PageFallback() {
 function AppContent() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
-  const { isBusy } = useNavigationProtection();
+  useBackendEvents();
   const [currentTab, setCurrentTab] = useState<TabType>("overview");
-  // 本地 CLI 页首次被打开后才挂载，之后常驻以保留状态（见渲染处说明）
-  const [hasVisitedLocalCli, setHasVisitedLocalCli] = useState(false);
-  const [marketplacePreset, setMarketplacePreset] = useState<MarketplacePreset>(null);
+  // 所有主页面首次访问后常驻挂载，切页零重新挂载、保留筛选和滚动位置。
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabType>>(() => new Set(["overview"]));
+  const [marketplaceViewRequest, setMarketplaceViewRequest] = useState<{
+    view: "browse" | "sources";
+    nonce: number;
+  } | null>(null);
   const [platform, setPlatform] = useState<Platform | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [isImportingFeatured, setIsImportingFeatured] = useState(false);
@@ -84,19 +101,27 @@ function AppContent() {
   const langRef = useRef(i18n.language);
   langRef.current = i18n.language;
 
-  const clearMarketplacePreset = useCallback(() => {
-    setMarketplacePreset(null);
+  const clearMarketplaceViewRequest = useCallback(() => {
+    setMarketplaceViewRequest(null);
   }, []);
 
-  const requestTabChange = useCallback(
-    (tab: TabType) => {
-      if (isBusy) return false;
-      if (tab === "local-cli") setHasVisitedLocalCli(true);
-      setCurrentTab(tab);
-      return true;
-    },
-    [isBusy]
-  );
+  const requestTabChange = useCallback((tab: TabType) => {
+    const resolvedTab: TabType = tab === "repositories" ? "marketplace" : tab;
+    if (tab === "repositories") {
+      setMarketplaceViewRequest({ view: "sources", nonce: Date.now() });
+    }
+    setVisitedTabs((prev) => {
+      if (prev.has(resolvedTab)) return prev;
+      const next = new Set(prev);
+      next.add(resolvedTab);
+      return next;
+    });
+    setCurrentTab(resolvedTab);
+    return true;
+  }, []);
+
+  // 全局效率快捷键：Cmd/Ctrl+K 聚焦当前页搜索框，Esc 清空或失焦
+  useGlobalShortcuts(currentTab);
 
   useEffect(() => {
     getPlatform().then(setPlatform);
@@ -130,8 +155,10 @@ function AppContent() {
     didRunStartupTasksRef.current = true;
 
     let cancelled = false;
+    let started = false;
 
     const refreshFeaturedResources = async () => {
+      started = true;
       const tasks: Promise<void>[] = [];
 
       if (
@@ -199,9 +226,9 @@ function AppContent() {
       try {
         const scannedRepos = await api.autoScanUnscannedRepositories();
         if (scannedRepos.length > 0) {
-          queryClient.invalidateQueries({ queryKey: ["skills"] });
+          queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
           queryClient.invalidateQueries({ queryKey: ["plugins"] });
-          queryClient.invalidateQueries({ queryKey: ["repositories"] });
+          queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
         }
       } catch (error) {
         console.debug("自动扫描仓库失败:", error);
@@ -212,6 +239,9 @@ function AppContent() {
       cancelled = true;
       clearTimeout(refreshTimer);
       clearTimeout(autoScanTimer);
+      if (!started) {
+        didRunStartupTasksRef.current = false;
+      }
     };
   }, [queryClient]);
 
@@ -221,6 +251,7 @@ function AppContent() {
     didRunOnboardingCheckRef.current = true;
 
     let cancelled = false;
+    let completed = false;
 
     const hasDecision = () => {
       try {
@@ -236,15 +267,19 @@ function AppContent() {
       try {
         const repos = await api.getRepositories();
         if (cancelled) return;
-        if (repos.length > 0) return;
+        if (repos.length > 0) {
+          completed = true;
+          return;
+        }
 
         try {
           const localSkills = await api.scanLocalSkills();
           if (cancelled) return;
           if (localSkills.length > 0) {
-            queryClient.invalidateQueries({ queryKey: ["skills"] });
-            queryClient.invalidateQueries({ queryKey: ["skills", "installed"] });
-            queryClient.invalidateQueries({ queryKey: ["scanResults"] });
+            completed = true;
+            queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
+            queryClient.invalidateQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true });
+            queryClient.invalidateQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true });
             return;
           }
         } catch (error) {
@@ -254,19 +289,27 @@ function AppContent() {
         try {
           const plugins = await api.getPluginsCached();
           if (cancelled) return;
-          if (plugins.some((plugin) => plugin.installed)) return;
+          if (plugins.some((plugin) => plugin.installed)) {
+            completed = true;
+            return;
+          }
         } catch (error) {
           console.debug("Failed to inspect cached plugins for onboarding:", error);
         }
 
+        completed = true;
         setImportDialogOpen(true);
       } catch (error) {
+        completed = true;
         console.debug("Failed to check repositories for onboarding:", error);
       }
     })();
 
     return () => {
       cancelled = true;
+      if (!completed) {
+        didRunOnboardingCheckRef.current = false;
+      }
     };
   }, [queryClient]);
 
@@ -295,7 +338,7 @@ function AppContent() {
 
       setImportDialogOpen(false);
       requestTabChange("marketplace");
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
 
       if (result.added_count > 0) {
         appToast.success(
@@ -313,9 +356,9 @@ function AppContent() {
         appToast.info(t("onboarding.importFeatured.toast.scanning"));
         const scannedRepos = await api.autoScanUnscannedRepositories();
         if (scannedRepos.length > 0) {
-          queryClient.invalidateQueries({ queryKey: ["skills"] });
+          queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
           queryClient.invalidateQueries({ queryKey: ["plugins"] });
-          queryClient.invalidateQueries({ queryKey: ["repositories"] });
+          queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
         }
       } catch (error) {
         console.debug("Auto scan after importing featured repositories failed:", error);
@@ -409,87 +452,89 @@ function AppContent() {
         {/* Sidebar */}
         <Sidebar currentTab={currentTab} onTabChange={requestTabChange} />
 
-        {/* Content Area - 更大的内边距，更宽敞的感觉 */}
+        {/* Content Area - 所有页面首次访问后常驻挂载，各自独立 Suspense 避免切页闪烁 */}
         <main className="flex-1 overflow-hidden">
-            <Suspense fallback={<PageFallback />}>
-              {currentTab === "overview" && (
-                <ErrorBoundary>
-                  <div className="h-full overflow-y-auto">
-                    <div className="p-8 animate-fade-in">
-                      <div className="max-w-6xl mx-auto">
-                        <OverviewPage />
-                      </div>
-                    </div>
-                  </div>
-                </ErrorBoundary>
-              )}
-              {currentTab === "installed" && (
-                <ErrorBoundary>
-                  <div className="h-full overflow-hidden">
-                    <InstalledSkillsPage />
-                  </div>
-                </ErrorBoundary>
-              )}
-              {currentTab === "marketplace" && (
-                <ErrorBoundary>
-                  <div className="h-full overflow-hidden">
-                    <MarketplacePage
-                      onNavigateToRepositories={() => requestTabChange("repositories")}
-                      onNavigateToOverview={() => requestTabChange("overview")}
-                      presetFilter={marketplacePreset ?? undefined}
-                      onPresetApplied={clearMarketplacePreset}
-                    />
-                  </div>
-                </ErrorBoundary>
-              )}
-              {currentTab === "repositories" && (
-                <ErrorBoundary>
-                  <div className="h-full overflow-y-auto">
-                    <div className="p-8 animate-fade-in">
-                      <div className="max-w-6xl mx-auto">
-                        <RepositoriesPage
-                          onNavigateToMarket={(options) => {
-                            if (!requestTabChange("marketplace")) return;
-                            setMarketplacePreset(
-                              options?.marketplaceName
-                                ? { marketplaceName: options.marketplaceName }
-                                : null
-                            );
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </ErrorBoundary>
-              )}
-              {currentTab === "settings" && (
-                <ErrorBoundary>
-                  <div className="h-full overflow-y-auto">
-                    <div className="p-8 animate-fade-in">
-                      <div className="max-w-6xl mx-auto">
-                        <SettingsPage />
-                      </div>
-                    </div>
-                  </div>
-                </ErrorBoundary>
-              )}
-            </Suspense>
-            {/*
-              LocalCliPage 首次进入后保持挂载：切换标签页不丢状态、不重复扫描。
-              但在用户从未打开过该页时不挂载 —— 它一挂载就会串行 spawn
-              npm/pnpm/pip/brew/scoop/choco 等一系列子进程做全量发现，
-              过去这些工作在冷启动时就已开始，是启动数秒内卡顿的主要来源之一。
-            */}
-            {hasVisitedLocalCli && (
+          {visitedTabs.has("overview") && (
+            <div
+              data-tab-pane="overview"
+              style={{ display: currentTab === "overview" ? "block" : "none" }}
+              className="h-full overflow-y-auto"
+            >
               <ErrorBoundary>
-                <div
-                  style={{ display: currentTab === "local-cli" ? "block" : "none" }}
-                  className="h-full overflow-hidden"
-                >
-                  <LocalCliPage />
-                </div>
+                <Suspense fallback={<PageFallback />}>
+                  <div className="p-8 animate-fade-in">
+                    <div className="max-w-6xl mx-auto">
+                      <OverviewPage />
+                    </div>
+                  </div>
+                </Suspense>
               </ErrorBoundary>
-            )}
+            </div>
+          )}
+          {visitedTabs.has("installed") && (
+            <div
+              data-tab-pane="installed"
+              style={{ display: currentTab === "installed" ? "block" : "none" }}
+              className="h-full overflow-hidden"
+            >
+              <ErrorBoundary>
+                <Suspense fallback={<PageFallback />}>
+                  <InstalledSkillsPage isActive={currentTab === "installed"} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has("marketplace") && (
+            <div
+              data-tab-pane="marketplace"
+              style={{ display: currentTab === "marketplace" ? "block" : "none" }}
+              className="h-full overflow-hidden"
+            >
+              <ErrorBoundary>
+                <Suspense fallback={<PageFallback />}>
+                  <MarketplacePage
+                    isActive={currentTab === "marketplace"}
+                    onNavigateToRepositories={() =>
+                      setMarketplaceViewRequest({ view: "sources", nonce: Date.now() })
+                    }
+                    onNavigateToOverview={() => requestTabChange("overview")}
+                    viewRequest={marketplaceViewRequest ?? undefined}
+                    onViewRequestHandled={clearMarketplaceViewRequest}
+                  />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has("settings") && (
+            <div
+              data-tab-pane="settings"
+              style={{ display: currentTab === "settings" ? "block" : "none" }}
+              className="h-full overflow-y-auto"
+            >
+              <ErrorBoundary>
+                <Suspense fallback={<PageFallback />}>
+                  <div className="p-8 animate-fade-in">
+                    <div className="max-w-6xl mx-auto">
+                      <SettingsPage />
+                    </div>
+                  </div>
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has("local-cli") && (
+            <div
+              data-tab-pane="local-cli"
+              style={{ display: currentTab === "local-cli" ? "block" : "none" }}
+              className="h-full overflow-hidden"
+            >
+              <ErrorBoundary>
+                <Suspense fallback={<PageFallback />}>
+                  <LocalCliPage />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
         </main>
       </div>
     </div>
@@ -499,7 +544,9 @@ function AppContent() {
 function App() {
   return (
     <QueryClientProvider client={reactQueryClient}>
-      <AppContent />
+      <TaskQueueProvider>
+        <AppContent />
+      </TaskQueueProvider>
       <Toaster
         position="top-right"
         expand

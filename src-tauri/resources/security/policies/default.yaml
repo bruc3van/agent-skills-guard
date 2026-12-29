@@ -147,8 +147,3 @@ strict_structure:
     - "config"
     - "src"
     - "lib"
-
-# 触发/描述质量
-trigger:
-  min_description_length: 10
-  keyword_baiting_threshold: 8

@@ -5,6 +5,28 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-12-29
+
+### 新增与体验优化
+
+- 侧边栏导航收敛为 4+1 结构（`概览`、`市场`、`已安装`、`CLI管理` + `设置`），仓库源管理合并至市场页内视图切换，主页面支持 Keep-Alive 常驻以保留滚动与筛选状态。
+- 新增全局后台任务队列中心与非阻塞侧边栏进度状态胶囊；新增 `Cmd/Ctrl+K` 聚焦搜索框与 `Esc` 清空失焦快捷键，并隔离后台隐藏页 Portal 弹窗。
+- 市场、已安装与本地 CLI 列表页接入容器宽度驱动的 `VirtualizedCardGrid` 虚拟化渲染与顶栏滚动折叠迟滞控制；已安装页新增多选批量同步/卸载、单卡级乐观更新与失败回滚隔离；安装路径选择器默认折叠摘要展示。
+
+### 性能优化
+
+- SQLite 升级至 Schema v2，启用 WAL 模式、6 个高频二级索引、3 条只读连接池、点查与批量事务写入，并移除废弃的 `installations` 表；启动期技能迁移改为后台异步执行并通过事件推送刷新。
+- 安全扫描引擎实现单遍 `WalkDir` 同步构建 `SkillContext` 与跨技能摘要、单行规则整文件预筛、零拷贝行切片与同形字 ASCII 快路径；Release 基准下 `scan_test_skills` 耗时 0.33s，`rule_matrix` 耗时 0.10s。
+- 本地 CLI 发现改为 5 路并发直读，支持 `(binary_mtime, binary_size)` 原生版本缓存与冷启动 SWR 快照事件推送；更新检查并发直连公共源（自动识别并回退私有 npm/pnpm/pip 源及 Homebrew 第三方 tap）；GitHub 仓库归档支持条件 `If-None-Match` 304 复用与异步流式写盘。
+- 移除 `date-fns`、`@lobehub/icons` 等 21 个未使用或重型前端依赖与 3 个未使用 Cargo 依赖，应用图标改用 0.96 KB SVG，前端主包体积减少 58.6%。
+
+### 安全与稳定性修复
+
+- 修复 Pipeline 分析中 Shell 引号/反斜杠拆词绕过、Windows CRLF 文件上 `PATH_TRAVERSAL_OPEN` 规则失效、本地技能目录清单计算失败静默跳过重扫以及 `__pycache__` 内符号链接绕过等安全边界缺陷。
+- 消除后端外层全局互斥锁瓶颈，统一按偏序锁（`repo_cache -> skills -> plugins -> local_cli`）保护并发读写、跨技能报告刷新及插件全表同步，修复 `Database::add_repository` 重复 URL 写入冲突与 Schema v2 列迁移吞错隐患。
+- 统一子进程超时执行器，修复 Windows `.cmd`/`.bat` 含空格路径与参数引号剥离、异步超时进程树清理及 Scoop 架构字段/Chocolatey shim 漏检问题。
+- 修复前端确认弹窗重复触发取消 IPC、加载态确认按钮未禁用、双冒号报错文案、快速双击扫描导致任务残留及 `StrictMode` 下的启动任务跳过问题。
+
 ## [1.3.7] - 2026-09-26
 
 ### 修复

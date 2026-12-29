@@ -1,5 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useInstalledSkills, useUninstallSkill, useUninstallSkillPath } from "../hooks/useSkills";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  INSTALLED_SKILLS_QUERY_KEY,
+  SCAN_RESULTS_QUERY_KEY,
+  SKILLS_CATALOG_QUERY_KEY,
+  useInstalledSkills,
+  useUninstallSkillPath,
+} from "../hooks/useSkills";
 import {
   useClaudeMarketplaces,
   usePlugins,
@@ -8,21 +14,10 @@ import {
 } from "../hooks/usePlugins";
 import { Plugin, Skill, SkillPluginUpgradeCandidate } from "../types";
 import { SecurityReport } from "../types/security";
-import {
-  Trash2,
-  Loader2,
-  FolderOpen,
-  Package,
-  Search,
-  SearchX,
-  Download,
-  Plug,
-  Lightbulb,
-  RefreshCw,
-} from "lucide-react";
+import { Loader2, Package, Search, SearchX, RefreshCw, CheckSquare, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { formatRepositoryTag, formatFailurePreview } from "../lib/utils";
+import { formatFailurePreview } from "../lib/utils";
 import { CyberSelect, type CyberSelectOption } from "./ui/CyberSelect";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
@@ -31,8 +26,6 @@ import {
   getDisplayedPluginToolIds,
   getDisplayedToolIds,
   getOperationSkillIds,
-  getVisibleInstalledPaths,
-  getVisiblePluginInstallPath,
   groupSkillsByName,
   normalizeInstalledSkills,
 } from "@/lib/installed-skills";
@@ -46,16 +39,19 @@ import {
   AlertDialogDescription,
   AlertDialogFooter,
 } from "./ui/alert-dialog";
-import { SkillSecurityDialog, SkillSecurityDialogConfirmButton } from "./ui/SkillSecurityDialog";
 import { SkillUninstallConfirmDialog } from "./SkillUninstallConfirmDialog";
 import { ToolSyncDialog } from "./ui/ToolSyncDialog";
-import { ToolIcons } from "./ui/ToolIcons";
-import {
-  AGENT_TOOLS_KEY,
-  useSyncSkillToTools,
-  useSyncAllSkillsToTools,
-  useAgentTools,
-} from "@/lib/agent-tools";
+import { buildToolPathMap } from "./ui/ToolIcons";
+import { SegmentedTabBar } from "./ui/SegmentedTabBar";
+import { InstalledSkillCard } from "./installed/InstalledSkillCard";
+import { InstalledPluginCard } from "./installed/InstalledPluginCard";
+import { InstalledMarketplaceCard } from "./installed/InstalledMarketplaceCard";
+import { SkillUpdateConfirmDialog } from "./installed/SkillUpdateConfirmDialog";
+import { CardGridSkeleton } from "./ui/CardGridSkeleton";
+import { VirtualizedCardGrid } from "./ui/VirtualizedCardGrid";
+import { useTaskQueue } from "@/contexts/TaskQueueContext";
+import { nextHeaderCollapsedState } from "@/lib/scroll";
+import { AGENT_TOOLS_KEY, useAgentTools, useSyncAllSkillsToTools } from "@/lib/agent-tools";
 
 const AVAILABLE_UPDATES_KEY = "available_updates";
 const AVAILABLE_PLUGIN_UPDATES_KEY = "available_plugin_updates";
@@ -94,8 +90,13 @@ const getMarketplaceOwner = (repoUrl: string) => {
   return match ? match[1] : "unknown";
 };
 
-export function InstalledSkillsPage() {
+export function InstalledSkillsPage({ isActive = true }: { isActive?: boolean } = {}) {
   const { t, i18n } = useTranslation();
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const uninstallingSkillIdsRef = useRef<Set<string>>(new Set());
+  const activeSyncOpsRef = useRef(0);
+  const cancelledUpdateRef = useRef<string | null>(null);
   const { data: installedSkills, isLoading: isSkillsLoading } = useInstalledSkills();
   const [shouldSyncPlugins, setShouldSyncPlugins] = useState(false);
   const [shouldLoadUpgradeCandidates, setShouldLoadUpgradeCandidates] = useState(false);
@@ -118,7 +119,6 @@ export function InstalledSkillsPage() {
     staleTime: 5 * 60 * 1000,
     retry: false,
   });
-  const uninstallMutation = useUninstallSkill();
   const uninstallPathMutation = useUninstallSkillPath();
   const uninstallPluginMutation = useUninstallPlugin();
   const removeMarketplaceMutation = useRemoveMarketplace();
@@ -146,16 +146,35 @@ export function InstalledSkillsPage() {
     );
   };
 
-  const syncSkillMutation = useSyncSkillToTools();
   const syncAllMutation = useSyncAllSkillsToTools();
   const [batchSyncOpen, setBatchSyncOpen] = useState(false);
-  const [pendingToggleTarget, setPendingToggleTarget] = useState<{
-    skillId: string;
-    toolId: string;
-  } | null>(null);
+  const [pendingToggleTools, setPendingToggleTools] = useState<Record<string, string>>({});
+  const [uninstallingSkillIds, setUninstallingSkillIds] = useState<Set<string>>(() => new Set());
 
   const [activeTab, setActiveTab] = useState<"all" | "skills" | "plugins" | "marketplaces">("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const { startTask, updateTask, finishTask, failTask } = useTaskQueue();
+  const [pendingSkillIds, setPendingSkillIds] = useState<Set<string>>(() => new Set());
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedSkillIds, setSelectedSkillIds] = useState<Set<string>>(() => new Set());
+  const [bulkSyncSelectedOpen, setBulkSyncSelectedOpen] = useState(false);
+  const [bulkUninstallConfirmOpen, setBulkUninstallConfirmOpen] = useState(false);
+  const [isBulkOperating, setIsBulkOperating] = useState(false);
+  const [pendingCancelSync, setPendingCancelSync] = useState<{
+    skillId: string;
+    toolId: string;
+    toolLabel: string;
+  } | null>(null);
+
+  const markSkillPending = useCallback((skillId: string, pending: boolean) => {
+    setPendingSkillIds((prev) => {
+      const next = new Set(prev);
+      if (pending) next.add(skillId);
+      else next.delete(skillId);
+      return next;
+    });
+  }, []);
   const [selectedRepository, setSelectedRepository] = useState("all");
   const [selectedTool, setSelectedTool] = useState("all");
   const [showUpdatesOnly, setShowUpdatesOnly] = useState(false);
@@ -378,10 +397,12 @@ export function InstalledSkillsPage() {
       // 确保 Claude Code / Codex 等软链图标即使在不重启的情况下也能正确点亮。
       const localSkills = await api.scanLocalSkills();
       await api.refreshSkillLinks();
-      await queryClient.refetchQueries({ queryKey: ["skills", "installed"] });
-      await queryClient.refetchQueries({ queryKey: ["skills"] });
-      await queryClient.refetchQueries({ queryKey: AGENT_TOOLS_KEY });
-      await queryClient.refetchQueries({ queryKey: ["scanResults"] });
+      await Promise.all([
+        queryClient.refetchQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true }),
+        queryClient.refetchQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true }),
+        queryClient.refetchQueries({ queryKey: AGENT_TOOLS_KEY, exact: true }),
+        queryClient.refetchQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true }),
+      ]);
       if (!options?.silent) {
         appToast.success(t("skills.installedPage.scanCompleted", { count: localSkills.length }));
       }
@@ -590,10 +611,12 @@ export function InstalledSkillsPage() {
     const failures: string[] = [];
 
     setBulkUpdateProgress({ done, total });
+    const bulkTaskId = startTask(t("installed.updatesFocus.bulkUpdate"), { done: 0, total });
 
     const advance = () => {
       done += 1;
       setBulkUpdateProgress({ done, total });
+      updateTask(bulkTaskId, { progress: { done, total } });
     };
 
     const pluginById = new Map(allPlugins.map((p) => [p.id, p]));
@@ -674,18 +697,20 @@ export function InstalledSkillsPage() {
 
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["plugins"] }),
-      queryClient.invalidateQueries({ queryKey: ["claudeMarketplaces"] }),
-      queryClient.refetchQueries({ queryKey: ["skills"] }),
-      queryClient.refetchQueries({ queryKey: ["skills", "installed"] }),
-      queryClient.refetchQueries({ queryKey: ["scanResults"] }),
+      queryClient.invalidateQueries({ queryKey: ["claudeMarketplaces"], exact: true }),
+      queryClient.refetchQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true }),
+      queryClient.refetchQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true }),
+      queryClient.refetchQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true }),
     ]);
 
     setBulkUpdateProgress(null);
 
     const failed = failures.length;
     if (failed === 0 && skipped === 0) {
+      finishTask(bulkTaskId, t("installed.updatesFocus.bulkAllSuccess", { success }));
       appToast.success(t("installed.updatesFocus.bulkAllSuccess", { success }));
     } else if (failed === 0) {
+      finishTask(bulkTaskId, t("installed.updatesFocus.bulkSummary", { success, skipped, failed }));
       appToast.success(t("installed.updatesFocus.bulkSummary", { success, skipped, failed }));
       appToast.info(t("installed.updatesFocus.bulkSkippedHint", { count: skipped }));
     } else {
@@ -694,6 +719,7 @@ export function InstalledSkillsPage() {
           ? t("installed.updatesFocus.bulkSummary", { success, skipped, failed })
           : t("installed.updatesFocus.bulkSummaryNoSkip", { success, failed });
       const names = formatFailurePreview(failures, i18n.language);
+      failTask(bulkTaskId, summary);
       appToast.error(`${summary} · ${t("installed.updatesFocus.bulkFailedItems", { names })}`);
       if (skipped > 0) {
         appToast.info(t("installed.updatesFocus.bulkSkippedHint", { count: skipped }));
@@ -921,9 +947,12 @@ export function InstalledSkillsPage() {
     return options;
   }, [activeTab, agentTools, t]);
 
+  const toolPathMap = useMemo(() => buildToolPathMap(agentTools), [agentTools]);
+
   const filteredSkills = useMemo(() => {
+    if (activeTab !== "skills") return [];
     let items = mergedInstalledSkills;
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
 
     if (selectedTool !== "all") {
       items = items.filter((skill) => getDisplayedToolIds(skill).includes(selectedTool));
@@ -959,17 +988,19 @@ export function InstalledSkillsPage() {
       return a.name.localeCompare(b.name);
     });
   }, [
+    activeTab,
     availableUpdates,
+    deferredSearchQuery,
     mergedInstalledSkills,
-    searchQuery,
     selectedRepository,
     selectedTool,
     showUpdatesOnly,
   ]);
 
   const filteredPlugins = useMemo(() => {
+    if (activeTab !== "plugins") return [];
     let items = installedPlugins;
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
 
     if (selectedRepository !== "all") {
       items = items.filter(
@@ -1003,11 +1034,19 @@ export function InstalledSkillsPage() {
       if (timeA !== timeB) return timeB - timeA;
       return a.name.localeCompare(b.name);
     });
-  }, [availablePluginUpdates, installedPlugins, searchQuery, selectedRepository, showUpdatesOnly]);
+  }, [
+    activeTab,
+    availablePluginUpdates,
+    deferredSearchQuery,
+    installedPlugins,
+    selectedRepository,
+    showUpdatesOnly,
+  ]);
 
   const filteredMarketplaces = useMemo(() => {
+    if (activeTab !== "marketplaces") return [];
     let items = installedMarketplaces;
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
 
     if (showUpdatesOnly) {
       items = items.filter((marketplace) => availableMarketplaceUpdates.has(marketplace.name));
@@ -1036,14 +1075,16 @@ export function InstalledSkillsPage() {
       return a.name.localeCompare(b.name);
     });
   }, [
+    activeTab,
     availableMarketplaceUpdates,
+    deferredSearchQuery,
     installedMarketplaces,
     marketplaceDescriptions,
-    searchQuery,
     showUpdatesOnly,
   ]);
 
   const filteredAllItems = useMemo<InstalledEntry[]>(() => {
+    if (activeTab !== "all") return [];
     const items: InstalledEntry[] = [
       ...mergedInstalledSkills.map((skill): InstalledEntry => ({ kind: "skill", item: skill })),
       ...installedPlugins.map((plugin): InstalledEntry => ({ kind: "plugin", item: plugin })),
@@ -1057,9 +1098,9 @@ export function InstalledSkillsPage() {
 
     if (!items.length) return [];
 
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
 
-    let filtered = items.filter((entry) => {
+    const filtered = items.filter((entry) => {
       const owner =
         entry.kind === "marketplace"
           ? getMarketplaceOwner(entry.item.repoUrl)
@@ -1112,14 +1153,15 @@ export function InstalledSkillsPage() {
       return a.item.name.localeCompare(b.item.name);
     });
   }, [
+    activeTab,
     availableMarketplaceUpdates,
     availablePluginUpdates,
     availableUpdates,
+    deferredSearchQuery,
     installedMarketplaces,
     installedPlugins,
     marketplaceDescriptions,
     mergedInstalledSkills,
-    searchQuery,
     selectedRepository,
     selectedTool,
     showUpdatesOnly,
@@ -1133,41 +1175,292 @@ export function InstalledSkillsPage() {
     setSearchQuery("");
   };
 
+  const invalidateSkillCaches = useCallback(
+    () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true }),
+        queryClient.invalidateQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true }),
+        queryClient.invalidateQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true }),
+      ]),
+    [queryClient]
+  );
+
   const executeSkillUninstall = async (skill: Skill) => {
-    setInstalledOps((prev) => ({ ...prev, uninstallingSkillId: skill.id }));
     const operationSkillIds = getOperationSkillIds(skill);
+    const idSet = new Set([skill.id, ...operationSkillIds]);
+    markSkillPending(skill.id, true);
+    uninstallingSkillIdsRef.current.add(skill.id);
+    setUninstallingSkillIds(new Set(uninstallingSkillIdsRef.current));
+    setInstalledOps((prev) => ({ ...prev, uninstallingSkillId: skill.id }));
+
+    await queryClient.cancelQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true });
+    const currentCached = queryClient.getQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY) ?? [];
+    const removedItems = currentCached.filter((item) => idSet.has(item.id));
+    queryClient.setQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY, (curr) => {
+      if (!curr) return curr;
+      return curr.filter((item) => !idSet.has(item.id));
+    });
+
     try {
       const results = await Promise.allSettled(
-        operationSkillIds.map((id) => uninstallMutation.mutateAsync(id))
+        operationSkillIds.map((id) => api.uninstallSkill(id))
       );
       const errors = results
         .filter((r): r is PromiseRejectedResult => r.status === "rejected")
         .map((r) => r.reason?.message || String(r.reason));
       if (errors.length === 0) {
+        setSelectedSkillIds((prev) => {
+          if (!prev.has(skill.id)) return prev;
+          const next = new Set(prev);
+          next.delete(skill.id);
+          return next;
+        });
+        await invalidateSkillCaches();
         appToast.success(t("skills.toast.uninstalled"));
       } else {
+        if (removedItems.length > 0) {
+          queryClient.setQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY, (curr) => {
+            if (!curr) return curr;
+            const existingIds = new Set(curr.map((item) => item.id));
+            const restored = removedItems.filter((item) => !existingIds.has(item.id));
+            return restored.length > 0 ? [...restored, ...curr] : curr;
+          });
+        }
+        await invalidateSkillCaches();
         appToast.error(`${t("skills.toast.uninstallFailed")}: ${errors.join("; ")}`);
       }
     } finally {
-      setInstalledOps((prev) => ({ ...prev, uninstallingSkillId: null }));
+      markSkillPending(skill.id, false);
+      uninstallingSkillIdsRef.current.delete(skill.id);
+      const remaining = Array.from(uninstallingSkillIdsRef.current);
+      setUninstallingSkillIds(new Set(remaining));
+      setInstalledOps((ops) => ({
+        ...ops,
+        uninstallingSkillId: remaining.length > 0 ? remaining[0] : null,
+      }));
     }
   };
 
   const baseOperationPending =
-    uninstallMutation.isPending ||
-    uninstallPathMutation.isPending ||
-    uninstallingPluginId !== null ||
-    updatingPluginId !== null ||
-    updatingMarketplaceName !== null ||
-    bulkUpdateProgress !== null;
+    bulkUpdateProgress !== null || isBulkOperating || syncAllMutation.isPending;
 
-  const renderSkillCard = (skill: Skill, index: number) => {
+  const executeToggleSkillTool = useCallback(
+    async (skill: Skill, toolId: string, active: boolean) => {
+      const current = skill.is_local_only
+        ? getDisplayedToolIds(skill).filter((id) => id !== "agents")
+        : (skill.linked_tools ?? []);
+      const allSkillIds = getOperationSkillIds(skill);
+      const idSet = new Set([skill.id, ...allSkillIds]);
+      const targetTools =
+        toolId === "agents"
+          ? current
+          : active
+            ? current.filter((id) => id !== toolId)
+            : [...new Set([...current, toolId])];
+      const promoteToUniversal = toolId === "agents" || (!active && targetTools.length > 0);
+
+      activeSyncOpsRef.current += 1;
+      markSkillPending(skill.id, true);
+      setPendingToggleTools((prev) => ({ ...prev, [skill.id]: toolId }));
+      await queryClient.cancelQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true });
+
+      const cachedSkills = queryClient.getQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY) ?? [];
+      const previousById = new Map<string, Skill>();
+      for (const item of cachedSkills) {
+        if (idSet.has(item.id)) {
+          previousById.set(item.id, item);
+        }
+      }
+      queryClient.setQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY, (curr) => {
+        if (!curr) return curr;
+        return curr.map((item) => {
+          if (!idSet.has(item.id)) return item;
+          return {
+            ...item,
+            linked_tools: targetTools,
+            is_local_only: promoteToUniversal ? false : item.is_local_only,
+          };
+        });
+      });
+
+      try {
+        for (const sid of allSkillIds) {
+          await api.syncSkillToTools(sid, targetTools);
+        }
+        appToast.success(
+          toolId === "agents"
+            ? t("installed_skills.promoted_to_universal", "已提升到通用目录")
+            : active
+              ? t("installed_skills.sync_removed", "已移除同步")
+              : t("installed_skills.sync_success", "同步成功")
+        );
+      } catch (e: unknown) {
+        if (previousById.size > 0) {
+          queryClient.setQueryData<Skill[]>(INSTALLED_SKILLS_QUERY_KEY, (curr) =>
+            curr ? curr.map((item) => previousById.get(item.id) ?? item) : curr
+          );
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        appToast.error(t("installed_skills.operation_failed", { error: msg }));
+      } finally {
+        activeSyncOpsRef.current = Math.max(0, activeSyncOpsRef.current - 1);
+        if (activeSyncOpsRef.current === 0) {
+          void Promise.all([
+            invalidateSkillCaches(),
+            queryClient.invalidateQueries({ queryKey: AGENT_TOOLS_KEY, exact: true }),
+          ]);
+        }
+        markSkillPending(skill.id, false);
+        setPendingToggleTools((prev) => {
+          if (!(skill.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[skill.id];
+          return next;
+        });
+      }
+    },
+    [invalidateSkillCaches, markSkillPending, queryClient, t]
+  );
+
+  const visibleSelectableSkills = useMemo(() => {
+    if (activeTab === "skills") return filteredSkills;
+    if (activeTab === "all") {
+      return filteredAllItems
+        .filter((entry): entry is { kind: "skill"; item: Skill } => entry.kind === "skill")
+        .map((entry) => entry.item);
+    }
+    return [];
+  }, [activeTab, filteredAllItems, filteredSkills]);
+
+  const effectiveSelectedSkills = useMemo(
+    () => visibleSelectableSkills.filter((skill) => selectedSkillIds.has(skill.id)),
+    [selectedSkillIds, visibleSelectableSkills]
+  );
+
+  useEffect(() => {
+    if (activeTab !== "all" && activeTab !== "skills") {
+      setSelectMode((prev) => (prev ? false : prev));
+      setSelectedSkillIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const visibleIds = new Set(visibleSelectableSkills.map((skill) => skill.id));
+    setSelectedSkillIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [activeTab, visibleSelectableSkills]);
+
+  useEffect(() => {
+    if (listContainerRef.current) {
+      listContainerRef.current.scrollTop = 0;
+    }
+  }, [activeTab, selectedRepository, selectedTool, showUpdatesOnly, deferredSearchQuery]);
+
+  const toggleSkillSelection = useCallback((skillId: string) => {
+    setSelectedSkillIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(skillId)) next.delete(skillId);
+      else next.add(skillId);
+      return next;
+    });
+  }, []);
+
+  const executeBulkSyncSelected = async (tools: string[]) => {
+    const targets = effectiveSelectedSkills;
+    if (targets.length === 0) return;
+    setIsBulkOperating(true);
+    const taskId = startTask(t("installed_skills.bulk_sync_selected", { count: targets.length }), {
+      done: 0,
+      total: targets.length,
+    });
+    let done = 0;
+    const errors: string[] = [];
+    try {
+      for (const skill of targets) {
+        try {
+          for (const sid of getOperationSkillIds(skill)) {
+            await api.syncSkillToTools(sid, tools);
+          }
+        } catch (err: unknown) {
+          errors.push(`${skill.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        done += 1;
+        updateTask(taskId, { progress: { done, total: targets.length } });
+      }
+      await Promise.all([
+        invalidateSkillCaches(),
+        queryClient.invalidateQueries({ queryKey: AGENT_TOOLS_KEY, exact: true }),
+      ]);
+      if (errors.length === 0) {
+        finishTask(taskId);
+        appToast.success(t("installed_skills.batch_sync_complete", "批量同步完成"));
+      } else {
+        failTask(taskId, `${errors.length}/${targets.length}: ${errors.join("; ")}`);
+        appToast.error(t("installed_skills.batch_sync_failed", { error: errors.join("; ") }));
+      }
+      setBulkSyncSelectedOpen(false);
+      setSelectedSkillIds(new Set());
+      setSelectMode(false);
+    } finally {
+      setIsBulkOperating(false);
+    }
+  };
+
+  const executeBulkUninstallSelected = async () => {
+    const targets = effectiveSelectedSkills;
+    if (targets.length === 0) return;
+    setIsBulkOperating(true);
+    const taskId = startTask(
+      t("installed_skills.bulk_uninstall_selected", { count: targets.length }),
+      { done: 0, total: targets.length }
+    );
+    let done = 0;
+    const errors: string[] = [];
+    try {
+      for (const skill of targets) {
+        try {
+          for (const sid of getOperationSkillIds(skill)) {
+            await api.uninstallSkill(sid);
+          }
+        } catch (err: unknown) {
+          errors.push(`${skill.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        done += 1;
+        updateTask(taskId, { progress: { done, total: targets.length } });
+      }
+      await invalidateSkillCaches();
+      if (errors.length === 0) {
+        finishTask(taskId);
+        appToast.success(t("skills.toast.uninstalled"));
+      } else {
+        failTask(taskId, `${errors.length}/${targets.length}: ${errors.join("; ")}`);
+        appToast.error(`${t("skills.toast.uninstallFailed")}: ${errors.join("; ")}`);
+      }
+      setBulkUninstallConfirmOpen(false);
+      setSelectedSkillIds(new Set());
+      setSelectMode(false);
+    } finally {
+      setIsBulkOperating(false);
+    }
+  };
+
+  const renderSkillCard = (skill: Skill, _index: number) => {
     const upgradeCandidate = skillPluginUpgradeByName.get(skill.name.toLowerCase());
+    const cardBusy =
+      baseOperationPending ||
+      pendingSkillIds.has(skill.id) ||
+      preparingUpdateSkillId === skill.id ||
+      confirmingUpdateSkillId === skill.id;
     return (
-      <SkillCard
+      <InstalledSkillCard
         key={`skill-${skill.id}`}
         skill={skill}
-        index={index}
         pluginUpgradeCandidate={upgradeCandidate}
         onShowPluginUpgrade={() => {
           if (upgradeCandidate) setPendingSkillPluginUpgrade(upgradeCandidate);
@@ -1178,10 +1471,10 @@ export function InstalledSkillsPage() {
             { skillId: skill.id, path },
             {
               onSuccess: () => appToast.success(t("skills.toast.uninstalled")),
-              onError: (error: any) =>
-                appToast.error(
-                  `${t("skills.toast.uninstallFailed")}: ${error?.message || String(error)}`
-                ),
+              onError: (error: unknown) => {
+                const msg = error instanceof Error ? error.message : String(error);
+                appToast.error(`${t("skills.toast.uninstallFailed")}: ${msg}`);
+              },
             }
           );
         }}
@@ -1190,73 +1483,31 @@ export function InstalledSkillsPage() {
             setPreparingUpdateSkillId(skill.id);
             const [report, conflicts] = await api.prepareSkillUpdate(skill.id, i18n.language);
             setPreparingUpdateSkillId(null);
+            cancelledUpdateRef.current = null;
             setPendingUpdate({ skill, report, conflicts });
-          } catch (error: any) {
+            if (!isActiveRef.current) {
+              appToast.info(t("skills.installedPage.updateScanResult"));
+            }
+          } catch (error: unknown) {
             setPreparingUpdateSkillId(null);
-            appToast.error(`${t("skills.toast.updateFailed")}: ${error?.message || String(error)}`);
+            const msg = error instanceof Error ? error.message : String(error);
+            appToast.error(`${t("skills.toast.updateFailed")}: ${msg}`);
           }
         }}
-        onToggleTool={async (toolId: string, active: boolean) => {
-          // 本地 skill 的 linked_tools 为空，需从路径推断当前所在工具列表
-          const current = skill.is_local_only
-            ? getDisplayedToolIds(skill).filter((id) => id !== "agents")
-            : (skill.linked_tools ?? []);
-          const allSkillIds = getOperationSkillIds(skill);
-
-          // 点击 .agents 按钮（仅本地 skill）→ 提升到通用目录，保留原工具链接
-          if (toolId === "agents") {
-            setPendingToggleTarget({ skillId: skill.id, toolId: "agents" });
-            try {
-              for (const sid of allSkillIds) {
-                await syncSkillMutation.mutateAsync({ skillId: sid, tools: current });
-              }
-              appToast.success(t("installed_skills.promoted_to_universal", "已提升到通用目录"));
-            } catch (e: any) {
-              appToast.error(
-                t("installed_skills.operation_failed", { error: String(e.message || e) })
-              );
-            } finally {
-              setPendingToggleTarget(null);
-            }
-            return;
-          }
-
-          const newTools = active
-            ? current.filter((id) => id !== toolId)
-            : [...new Set([...current, toolId])];
-          setPendingToggleTarget({ skillId: skill.id, toolId });
-          try {
-            for (const sid of allSkillIds) {
-              await syncSkillMutation.mutateAsync({ skillId: sid, tools: newTools });
-            }
-            appToast.success(
-              active
-                ? t("installed_skills.sync_removed", "已移除同步")
-                : t("installed_skills.sync_success", "同步成功")
-            );
-          } catch (e: any) {
-            appToast.error(
-              t("installed_skills.operation_failed", { error: String(e.message || e) })
-            );
-          } finally {
-            setPendingToggleTarget(null);
-          }
-        }}
-        pendingToolId={
-          pendingToggleTarget?.skillId === skill.id ? pendingToggleTarget.toolId : null
+        onToggleTool={(toolId, active) => void executeToggleSkillTool(skill, toolId, active)}
+        onRequestCancelSync={(toolId, toolLabel) =>
+          setPendingCancelSync({ skillId: skill.id, toolId, toolLabel })
         }
+        toolPathMap={toolPathMap}
+        pendingToolId={pendingToggleTools[skill.id] ?? null}
         hasUpdate={availableUpdates.has(skill.id)}
-        isUninstalling={uninstallingSkillId === skill.id}
+        isUninstalling={uninstallingSkillIds.has(skill.id)}
         isPreparingUpdate={preparingUpdateSkillId === skill.id}
         isApplyingUpdate={confirmingUpdateSkillId === skill.id}
-        isAnyOperationPending={
-          baseOperationPending ||
-          preparingUpdateSkillId !== null ||
-          confirmingUpdateSkillId !== null ||
-          syncSkillMutation.isPending ||
-          syncAllMutation.isPending ||
-          pendingToggleTarget !== null
-        }
+        isAnyOperationPending={cardBusy}
+        selectable={selectMode}
+        selected={selectedSkillIds.has(skill.id)}
+        onToggleSelect={() => toggleSkillSelection(skill.id)}
       />
     );
   };
@@ -1364,6 +1615,26 @@ export function InstalledSkillsPage() {
               <div className="flex items-center justify-between gap-4 mb-4">
                 <h1 className="text-headline text-foreground">{t("nav.installed")}</h1>
                 <div className="flex items-center gap-2">
+                  {(activeTab === "all" || activeTab === "skills") &&
+                    mergedInstalledSkills.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectMode((prev) => {
+                            if (prev) setSelectedSkillIds(new Set());
+                            return !prev;
+                          });
+                        }}
+                        className={`h-10 px-4 flex items-center gap-2 text-sm ${
+                          selectMode ? "apple-button-primary" : "apple-button-secondary"
+                        }`}
+                      >
+                        <CheckSquare className="w-4 h-4" />
+                        {selectMode
+                          ? t("installed_skills.exit_select_mode")
+                          : t("installed_skills.select_mode")}
+                      </button>
+                    )}
                   <button
                     onClick={() => setBatchSyncOpen(true)}
                     disabled={syncAllMutation.isPending}
@@ -1411,54 +1682,35 @@ export function InstalledSkillsPage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 mb-4">
-              <InstalledTabButton
-                active={activeTab === "all"}
-                onClick={() => {
-                  setActiveTab("all");
-                  setSelectedRepository("all");
-                  setSelectedTool("all");
-                  setSearchQuery("");
-                }}
-                label={t("installed.tabs.all", { count: tabCounts.all })}
-              />
-              <InstalledTabButton
-                active={activeTab === "skills"}
-                onClick={() => {
-                  setActiveTab("skills");
-                  setSelectedRepository("all");
-                  setSelectedTool("all");
-                  setSearchQuery("");
-                }}
-                label={t("installed.tabs.skills", { count: tabCounts.skills })}
-              />
-              <InstalledTabButton
-                active={activeTab === "plugins"}
-                onClick={() => {
-                  setActiveTab("plugins");
-                  setSelectedRepository("all");
-                  setSelectedTool("all");
-                  setSearchQuery("");
-                }}
-                label={t("installed.tabs.plugins", { count: tabCounts.plugins })}
-              />
-              <InstalledTabButton
-                active={activeTab === "marketplaces"}
-                onClick={() => {
-                  setActiveTab("marketplaces");
-                  setSelectedRepository("all");
-                  setSelectedTool("all");
-                  setSearchQuery("");
-                }}
-                label={t("installed.tabs.marketplaces", { count: tabCounts.marketplaces })}
-              />
-            </div>
+            <SegmentedTabBar
+              value={activeTab}
+              onChange={(next) => {
+                setActiveTab(next);
+                setSelectedRepository("all");
+                setSelectedTool("all");
+                setSearchQuery("");
+              }}
+              items={[
+                { value: "all", label: t("installed.tabs.all", { count: tabCounts.all }) },
+                { value: "skills", label: t("installed.tabs.skills", { count: tabCounts.skills }) },
+                {
+                  value: "plugins",
+                  label: t("installed.tabs.plugins", { count: tabCounts.plugins }),
+                },
+                {
+                  value: "marketplaces",
+                  label: t("installed.tabs.marketplaces", { count: tabCounts.marketplaces }),
+                },
+              ]}
+              className="flex items-center gap-2 mb-4"
+            />
 
             <div className="flex gap-3 items-center flex-wrap">
               <div className="relative flex-1 min-w-[300px]">
                 <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                 <input
                   type="text"
+                  data-global-search="true"
                   placeholder={
                     activeTab === "skills"
                       ? t("skills.installedPage.search")
@@ -1586,6 +1838,50 @@ export function InstalledSkillsPage() {
               </div>
             )}
 
+            {selectMode && (activeTab === "all" || activeTab === "skills") && (
+              <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-primary/20 bg-primary/5 px-4 py-2.5 text-xs">
+                <span className="font-medium text-foreground">
+                  {t("installed_skills.selected_count", { count: effectiveSelectedSkills.length })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedSkillIds(new Set(visibleSelectableSkills.map((s) => s.id)))
+                  }
+                  className="h-8 rounded-full border border-border bg-card px-3 text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  {t("installed_skills.select_all")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSkillIds(new Set())}
+                  className="h-8 rounded-full border border-border bg-card px-3 text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  {t("installed_skills.clear_selection")}
+                </button>
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={effectiveSelectedSkills.length === 0 || isBulkOperating}
+                    onClick={() => setBulkSyncSelectedOpen(true)}
+                    className="apple-button-secondary h-8 px-3 text-xs flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    {t("installed_skills.batch_sync")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={effectiveSelectedSkills.length === 0 || isBulkOperating}
+                    onClick={() => setBulkUninstallConfirmOpen(true)}
+                    className="apple-button-destructive h-8 px-3 text-xs flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {t("installed_skills.bulk_uninstall")}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {pageBusyMessage && (
               <div className="mt-4">
                 <PageBusyNotice message={pageBusyMessage} />
@@ -1600,36 +1896,57 @@ export function InstalledSkillsPage() {
         aria-busy={pageBusyMessage ? "true" : "false"}
         className="flex-1 overflow-y-auto overscroll-contain px-8 pb-8"
         onScroll={(e) => {
-          const top = (e.currentTarget as HTMLDivElement).scrollTop;
-          setIsHeaderCollapsed(top > 8);
+          const el = e.currentTarget as HTMLDivElement;
+          setIsHeaderCollapsed((prev) => nextHeaderCollapsedState(el, prev));
         }}
       >
         <div className={`max-w-6xl mx-auto ${isHeaderCollapsed ? "pt-4" : "pt-6"}`}>
           {isLoading ? (
-            <div className="flex flex-col items-center justify-center py-20">
-              <Loader2 className="w-10 h-10 text-blue-500 animate-spin mb-4" />
-              <p className="text-sm text-muted-foreground">{t("skills.loading")}</p>
-            </div>
+            <CardGridSkeleton count={6} />
           ) : activeTab === "all" && filteredAllItems.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 auto-rows-fr">
-              {filteredAllItems.map((entry, index) => {
+            <VirtualizedCardGrid
+              items={filteredAllItems}
+              scrollContainerRef={listContainerRef}
+              getKey={(entry) =>
+                entry.kind === "marketplace"
+                  ? `marketplace-${entry.item.name}`
+                  : `${entry.kind}-${entry.item.id}`
+              }
+              estimatedRowHeight={320}
+              gridClassName="gap-5 auto-rows-fr"
+              renderItem={(entry, index) => {
                 if (entry.kind === "skill") return renderSkillCard(entry.item, index);
                 if (entry.kind === "plugin") return renderPluginCard(entry.item);
                 return renderMarketplaceCard(entry.item);
-              })}
-            </div>
+              }}
+            />
           ) : activeTab === "skills" && filteredSkills.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 auto-rows-fr">
-              {filteredSkills.map((skill, index) => renderSkillCard(skill, index))}
-            </div>
+            <VirtualizedCardGrid
+              items={filteredSkills}
+              scrollContainerRef={listContainerRef}
+              getKey={(skill) => `skill-${skill.id}`}
+              estimatedRowHeight={320}
+              gridClassName="gap-5 auto-rows-fr"
+              renderItem={(skill, index) => renderSkillCard(skill, index)}
+            />
           ) : activeTab === "plugins" && filteredPlugins.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 auto-rows-fr">
-              {filteredPlugins.map((plugin) => renderPluginCard(plugin))}
-            </div>
+            <VirtualizedCardGrid
+              items={filteredPlugins}
+              scrollContainerRef={listContainerRef}
+              getKey={(plugin) => `plugin-${plugin.id}`}
+              estimatedRowHeight={300}
+              gridClassName="gap-5 auto-rows-fr"
+              renderItem={(plugin) => renderPluginCard(plugin)}
+            />
           ) : activeTab === "marketplaces" && filteredMarketplaces.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 auto-rows-fr">
-              {filteredMarketplaces.map((marketplace) => renderMarketplaceCard(marketplace))}
-            </div>
+            <VirtualizedCardGrid
+              items={filteredMarketplaces}
+              scrollContainerRef={listContainerRef}
+              getKey={(marketplace) => `marketplace-${marketplace.name}`}
+              estimatedRowHeight={240}
+              gridClassName="gap-5 auto-rows-fr"
+              renderItem={(marketplace) => renderMarketplaceCard(marketplace)}
+            />
           ) : (
             <div className="flex flex-col items-center justify-center py-20 apple-card">
               <div className="w-20 h-20 rounded-full bg-secondary flex items-center justify-center mb-5">
@@ -1642,19 +1959,20 @@ export function InstalledSkillsPage() {
                 )}
               </div>
               <p className="text-sm text-muted-foreground">
-                {searchQuery ||
-                (activeTab !== "marketplaces" && selectedRepository !== "all") ||
-                selectedTool !== "all"
+                {searchQuery.trim()
                   ? t("installed.empty.noResults", { query: searchQuery })
-                  : showUpdatesOnly
-                    ? t("installed.empty.noUpdates")
-                    : activeTab === "all"
-                      ? t("installed.empty.all")
-                      : activeTab === "skills"
-                        ? t("skills.installedPage.empty")
-                        : activeTab === "plugins"
-                          ? t("installed.plugins.empty")
-                          : t("installed.marketplaces.empty")}
+                  : (activeTab !== "marketplaces" && selectedRepository !== "all") ||
+                      selectedTool !== "all"
+                    ? t("installed.empty.noItemsInFilter")
+                    : showUpdatesOnly
+                      ? t("installed.empty.noUpdates")
+                      : activeTab === "all"
+                        ? t("installed.empty.all")
+                        : activeTab === "skills"
+                          ? t("skills.installedPage.empty")
+                          : activeTab === "plugins"
+                            ? t("installed.plugins.empty")
+                            : t("installed.marketplaces.empty")}
               </p>
               {(searchQuery ||
                 (activeTab !== "marketplaces" && selectedRepository !== "all") ||
@@ -1670,14 +1988,17 @@ export function InstalledSkillsPage() {
                   {t("installed.empty.clearFilters")}
                 </button>
               )}
-              {!searchQuery && selectedRepository === "all" && showUpdatesOnly && (
-                <button
-                  onClick={() => setShowUpdatesOnly(false)}
-                  className="mt-5 apple-button-secondary"
-                >
-                  {t("installed.updatesFocus.showAll")}
-                </button>
-              )}
+              {!searchQuery &&
+                (activeTab === "marketplaces" || selectedRepository === "all") &&
+                selectedTool === "all" &&
+                showUpdatesOnly && (
+                  <button
+                    onClick={() => setShowUpdatesOnly(false)}
+                    className="mt-5 apple-button-secondary"
+                  >
+                    {t("installed.updatesFocus.showAll")}
+                  </button>
+                )}
             </div>
           )}
         </div>
@@ -1714,13 +2035,16 @@ export function InstalledSkillsPage() {
         }}
       />
 
-      <UpdateConfirmDialog
-        open={pendingUpdate !== null}
+      <SkillUpdateConfirmDialog
+        open={isActive && pendingUpdate !== null}
         onClose={async () => {
           if (confirmingUpdateSkillId) return;
           if (pendingUpdate) {
+            const skillId = pendingUpdate.skill.id;
+            if (cancelledUpdateRef.current === skillId) return;
+            cancelledUpdateRef.current = skillId;
             try {
-              await api.cancelSkillUpdate(pendingUpdate.skill.id);
+              await api.cancelSkillUpdate(skillId);
             } catch (error: any) {
               console.error("[ERROR] 取消更新失败:", error);
             }
@@ -1738,9 +2062,11 @@ export function InstalledSkillsPage() {
                   pendingUpdate.report.partial_scan || pendingUpdate.report.skipped_files?.length
                 )
               );
-              await queryClient.refetchQueries({ queryKey: ["skills"] });
-              await queryClient.refetchQueries({ queryKey: ["skills", "installed"] });
-              await queryClient.refetchQueries({ queryKey: ["scanResults"] });
+              await Promise.all([
+                queryClient.refetchQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true }),
+                queryClient.refetchQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true }),
+                queryClient.refetchQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true }),
+              ]);
               setAvailableUpdates((prev) => {
                 const newMap = new Map(prev);
                 newMap.delete(pendingUpdate.skill.id);
@@ -1764,7 +2090,7 @@ export function InstalledSkillsPage() {
       />
 
       <AlertDialog
-        open={pendingSkillPluginUpgrade !== null}
+        open={isActive && pendingSkillPluginUpgrade !== null}
         onOpenChange={(open) => {
           if (!open) setPendingSkillPluginUpgrade(null);
         }}
@@ -1835,7 +2161,7 @@ export function InstalledSkillsPage() {
                 }
               }}
               disabled={!pluginUpgradeCommands}
-              className="macos-button-primary disabled:opacity-50"
+              className="apple-button-primary disabled:opacity-50"
             >
               {t("skills.installedPage.upgradeDialog.copy")}
             </button>
@@ -1942,7 +2268,9 @@ export function InstalledSkillsPage() {
       {/* 批量同步对话框 */}
       <ToolSyncDialog
         open={batchSyncOpen}
-        onOpenChange={setBatchSyncOpen}
+        onOpenChange={(open) => {
+          if (!syncAllMutation.isPending) setBatchSyncOpen(open);
+        }}
         title={t("installed_skills.batch_sync_all_title", "批量同步所有已安装 Skill")}
         description={t(
           "installed_skills.batch_sync_all_desc",
@@ -1962,636 +2290,93 @@ export function InstalledSkillsPage() {
           }
         }}
       />
-    </div>
-  );
-}
-
-function InstalledTabButton({
-  active,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`h-9 px-4 rounded-lg text-sm transition-colors border ${
-        active
-          ? "bg-primary text-primary-foreground border-primary"
-          : "bg-card text-muted-foreground border-border hover:text-foreground hover:border-primary/40"
-      }`}
-    >
-      {label}
-    </button>
-  );
-}
-
-function InstalledMarketplaceCard({
-  marketplaceName,
-  marketplaceRepo,
-  description,
-  installedCount,
-  totalCount,
-  hasUpdate,
-  latestHead,
-  isUpdating,
-  isRemoving,
-  isAnyOperationPending,
-  onUpdate,
-  onRemove,
-}: {
-  marketplaceName: string;
-  marketplaceRepo: string;
-  description?: string;
-  installedCount: number;
-  totalCount: number;
-  hasUpdate: boolean;
-  latestHead?: string;
-  isUpdating: boolean;
-  isRemoving: boolean;
-  isAnyOperationPending: boolean;
-  onUpdate: () => void;
-  onRemove: () => void;
-}) {
-  const { t } = useTranslation();
-
-  return (
-    <div className="apple-card p-6 group flex flex-col h-full">
-      <div className="flex items-start justify-between mb-4">
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2.5 mb-1 flex-wrap">
-            <h3 className="font-semibold text-foreground">{marketplaceName}</h3>
-            <span className="text-xs px-2.5 py-1 rounded-full font-medium text-purple-600 bg-purple-500/10">
-              Marketplace
-            </span>
-          </div>
-        </div>
-
-        <div className="flex gap-2 ml-4">
-          {hasUpdate && (
-            <button
-              onClick={onUpdate}
-              disabled={isAnyOperationPending}
-              title={
-                latestHead
-                  ? t("plugins.marketplaces.updates.available", { version: latestHead })
-                  : undefined
-              }
-              className="apple-button-primary h-8 px-3 text-xs flex items-center gap-1.5"
-            >
-              {isUpdating ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  {t("plugins.marketplaces.updates.updating")}
-                </>
-              ) : (
-                <>
-                  <Download className="w-3.5 h-3.5" />
-                  {t("plugins.marketplaces.updates.update")}
-                </>
-              )}
-            </button>
-          )}
-          <button
-            onClick={onRemove}
-            disabled={isAnyOperationPending}
-            className="apple-button-destructive h-8 px-3 text-xs flex items-center gap-1.5 disabled:opacity-50"
-          >
-            {isRemoving ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {t("plugins.removingMarketplace")}
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-3.5 h-3.5" />
-                {t("plugins.removeMarketplace")}
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {description && (
-        <p className="text-sm text-muted-foreground mb-4 leading-5 overflow-hidden [display:-webkit-box] [-webkit-line-clamp:3] [-webkit-box-orient:vertical]">
-          {description}
-        </p>
-      )}
-
-      <div className="text-sm text-muted-foreground mt-auto">
-        <span className="text-blue-500 font-medium">
-          {t("installed.marketplaces.pluginsCount")}
-        </span>{" "}
-        {installedCount} / {totalCount}
-      </div>
-
-      <div className="text-sm text-muted-foreground mt-2">
-        <span className="text-blue-500 font-medium">{t("installed.marketplaces.source")}</span>{" "}
-        {marketplaceRepo ? (
-          <a
-            href={marketplaceRepo}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-blue-500 hover:text-blue-600 transition-colors break-all"
-          >
-            {marketplaceRepo}
-          </a>
-        ) : (
-          <span>{t("skills.empty")}</span>
-        )}
-      </div>
-    </div>
-  );
-}
-
-interface SkillCardProps {
-  skill: Skill;
-  index: number;
-  pluginUpgradeCandidate?: SkillPluginUpgradeCandidate;
-  onShowPluginUpgrade: () => void;
-  onUninstall: () => void;
-  onUninstallPath: (path: string) => void;
-  onUpdate: () => void;
-  onToggleTool: (toolId: string, active: boolean) => void;
-  pendingToolId?: string | null;
-  hasUpdate: boolean;
-  isUninstalling: boolean;
-  isPreparingUpdate: boolean;
-  isApplyingUpdate: boolean;
-  isAnyOperationPending: boolean;
-}
-
-function CardCornerBadge({ kind, label }: { kind: "skill" | "plugin"; label: string }) {
-  const className = kind === "skill" ? "bg-blue-600" : "bg-purple-600";
-
-  return (
-    <div
-      style={{
-        clipPath: "polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%)",
-      }}
-      className={`pointer-events-none absolute left-5 top-0 z-10 select-none px-2 pt-1 pb-3 text-xs font-semibold leading-none text-white shadow-md ${className}`}
-    >
-      {label}
-    </div>
-  );
-}
-
-function SkillCard({
-  skill,
-  pluginUpgradeCandidate,
-  onShowPluginUpgrade,
-  onUninstall,
-  onUninstallPath,
-  onUpdate,
-  onToggleTool,
-  pendingToolId,
-  hasUpdate,
-  isUninstalling,
-  isPreparingUpdate,
-  isApplyingUpdate,
-  isAnyOperationPending,
-}: SkillCardProps) {
-  const { t } = useTranslation();
-  return (
-    <div className="apple-card p-6 pt-10 group flex flex-col h-full relative">
-      <CardCornerBadge kind="skill" label={t("skills.badge")} />
-      <div className="flex items-start justify-between mb-4">
-        <div className="flex-1">
-          <div className="flex items-center gap-2.5 mb-1 flex-wrap">
-            <h3 className="font-semibold text-foreground">{skill.name}</h3>
-            <span
-              className={`text-xs px-2.5 py-1 rounded-full font-medium ${
-                skill.repository_owner === "local"
-                  ? "text-muted-foreground bg-secondary"
-                  : "text-blue-600 bg-blue-500/10"
-              }`}
-            >
-              {formatRepositoryTag(skill)}
-            </span>
-            {skill.is_local_only && (
-              <span className="text-xs px-2.5 py-1 rounded-full font-medium text-amber-600 bg-amber-500/10">
-                {t("installed_skills.local", "本地")}
-              </span>
-            )}
-            {pluginUpgradeCandidate && (
-              <span className="text-xs px-2.5 py-1 rounded-full font-medium text-warning bg-warning/10">
-                {t("skills.installedPage.upgradeBadge")}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="flex gap-2 ml-4">
-          {pluginUpgradeCandidate && (
-            <button
-              onClick={onShowPluginUpgrade}
-              disabled={isAnyOperationPending}
-              aria-label={`${t("skills.installedPage.upgradeToPlugin")}: ${skill.name}`}
-              title={`${t("skills.installedPage.upgradeToPlugin")}: ${skill.name}`}
-              className="apple-button-secondary h-8 px-3 text-xs flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <Plug className="w-3.5 h-3.5" />
-              {t("skills.installedPage.upgradeToPlugin")}
-            </button>
-          )}
-          {hasUpdate && !skill.repository_owner?.includes("local") && (
-            <button
-              onClick={onUpdate}
-              disabled={isAnyOperationPending}
-              aria-label={`${t("skills.update")}: ${skill.name}`}
-              title={`${t("skills.update")}: ${skill.name}`}
-              className="apple-button-primary h-8 px-3 text-xs flex items-center gap-1.5"
-            >
-              {isPreparingUpdate || isApplyingUpdate ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  {isApplyingUpdate
-                    ? t("skills.installedPage.applyingUpdate")
-                    : t("skills.installedPage.securityChecking")}
-                </>
-              ) : (
-                <>
-                  <Download className="w-3.5 h-3.5" />
-                  {t("skills.update")}
-                </>
-              )}
-            </button>
-          )}
-          <button
-            onClick={onUninstall}
-            disabled={isAnyOperationPending}
-            aria-label={`${t("skills.uninstallAll")}: ${skill.name}`}
-            title={`${t("skills.uninstallAll")}: ${skill.name}`}
-            className="apple-button-destructive h-8 px-3 text-xs flex items-center gap-1.5"
-          >
-            {isUninstalling ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {t("skills.uninstalling")}
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-3.5 h-3.5" />
-                {t("skills.uninstallAll")}
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Description - 自动填充剩余空间 */}
-      <div className="relative mb-4">
-        <p
-          title={skill.description || undefined}
-          className="text-sm text-muted-foreground leading-5 h-[3.75rem] overflow-hidden [display:-webkit-box] [-webkit-line-clamp:3] [-webkit-box-orient:vertical]"
-        >
-          {skill.description || t("skills.noDescription")}
-        </p>
-      </div>
-
-      {/* Repository - 固定在底部 */}
-      <div className="text-sm text-muted-foreground mb-4">
-        <span className="text-blue-500 font-medium">{t("skills.repo")}</span>{" "}
-        {skill.repository_url === "local" ? (
-          <span>{skill.repository_url}</span>
-        ) : (
-          <a
-            href={skill.repository_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-blue-500 hover:text-blue-600 transition-colors break-all"
-          >
-            {skill.repository_url}
-          </a>
-        )}
-      </div>
-
-      {/* Tool Icons */}
-      <ToolIcons
-        activeToolIds={getDisplayedToolIds(skill)}
-        isLocalOnly={skill.is_local_only}
-        onToggle={onToggleTool}
-        disabled={isAnyOperationPending}
-        pendingToolId={pendingToolId}
+      {/* 批量同步已选 Skills 对话框 */}
+      <ToolSyncDialog
+        open={bulkSyncSelectedOpen}
+        onOpenChange={(open) => {
+          if (!isBulkOperating) setBulkSyncSelectedOpen(open);
+        }}
+        title={t("installed_skills.bulk_sync_selected", { count: effectiveSelectedSkills.length })}
+        description={t("installed_skills.batch_sync_all_desc")}
+        initialSelected={[]}
+        loading={isBulkOperating}
+        onConfirm={(tools) => void executeBulkSyncSelected(tools)}
       />
 
-      {/* Installed Paths — 仅显示非默认工具目录的路径（如 VS Code 项目目录） */}
-      {(() => {
-        const extraPaths = getVisibleInstalledPaths(skill);
-        if (extraPaths.length === 0) return null;
-        return (
-          <div className="pt-4 border-t border-border/60">
-            <div className="text-xs font-medium text-blue-500 mb-3">
-              {t("installed_skills.project_install_paths", { count: extraPaths.length })}
-            </div>
-            <div className="space-y-2">
-              {extraPaths.map((path, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between gap-3 p-3 bg-secondary/50 rounded-xl"
-                >
-                  <div className="flex items-center gap-3 flex-1 min-w-0">
-                    <button
-                      onClick={async () => {
-                        try {
-                          await api.openSkillDirectory(path);
-                          appToast.success(t("skills.folder.opened"), { duration: 5000 });
-                        } catch (error: any) {
-                          appToast.error(
-                            t("skills.folder.openFailed", {
-                              error: error?.message || String(error),
-                            }),
-                            { duration: 5000 }
-                          );
-                        }
-                      }}
-                      aria-label={`${t("skills.folder.opened")}: ${path}`}
-                      title={`${t("skills.folder.opened")}: ${path}`}
-                      className="text-blue-500 hover:text-blue-600 transition-colors"
-                    >
-                      <FolderOpen className="w-4 h-4" />
-                    </button>
-                    <span className="text-sm text-muted-foreground truncate" title={path}>
-                      {path}
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => onUninstallPath(path)}
-                    disabled={isAnyOperationPending}
-                    aria-label={`${t("skills.uninstall")}: ${path}`}
-                    title={`${t("skills.uninstall")}: ${path}`}
-                    className="text-red-500 hover:text-red-600 transition-colors disabled:opacity-50"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
-    </div>
-  );
-}
-
-interface InstalledPluginCardProps {
-  plugin: Plugin;
-  hasUpdate: boolean;
-  latestVersion?: string;
-  isUpdating: boolean;
-  isUninstalling: boolean;
-  isAnyOperationPending: boolean;
-  onUpdate: () => void;
-  onUninstall: () => void;
-}
-
-function InstalledPluginCard({
-  plugin,
-  hasUpdate,
-  latestVersion,
-  isUpdating,
-  isUninstalling,
-  isAnyOperationPending,
-  onUpdate,
-  onUninstall,
-}: InstalledPluginCardProps) {
-  const { t } = useTranslation();
-  const installPath = getVisiblePluginInstallPath(plugin);
-
-  return (
-    <div className="apple-card p-6 pt-10 group flex flex-col h-full relative">
-      <CardCornerBadge kind="plugin" label={t("plugins.badge")} />
-      <div className="flex items-start justify-between mb-4">
-        <div className="flex-1">
-          <div className="flex items-center gap-2.5 mb-1 flex-wrap">
-            <h3 className="font-semibold text-foreground">{plugin.name}</h3>
-            <span
-              className={`text-xs px-2.5 py-1 rounded-full font-medium ${
-                plugin.repository_owner === "local"
-                  ? "text-muted-foreground bg-secondary"
-                  : "text-blue-600 bg-blue-500/10"
-              }`}
-            >
-              {formatRepositoryTag(plugin)}
-            </span>
-          </div>
-          {plugin.marketplace_name && (
-            <div className="text-xs text-muted-foreground">
-              {t("plugins.marketplace")}: {plugin.marketplace_name}
-            </div>
-          )}
-        </div>
-
-        <div className="flex gap-2 ml-4">
-          {hasUpdate && (
+      {/* 批量卸载已选 Skills 确认弹窗 */}
+      <AlertDialog
+        open={bulkUninstallConfirmOpen}
+        onOpenChange={(open) => {
+          if (!isBulkOperating) setBulkUninstallConfirmOpen(open);
+        }}
+      >
+        <AlertDialogContent className="max-w-md">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("installed_skills.bulk_uninstall_title", {
+                count: effectiveSelectedSkills.length,
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("installed_skills.bulk_uninstall_desc", { count: effectiveSelectedSkills.length })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isBulkOperating}>{t("skills.cancel")}</AlertDialogCancel>
             <button
-              onClick={onUpdate}
-              disabled={isAnyOperationPending}
-              aria-label={`${t("plugins.updates.update")}: ${plugin.name}`}
-              title={
-                latestVersion
-                  ? `${t("plugins.updates.update")}: ${plugin.name} (${t("plugins.updates.available", { version: latestVersion })})`
-                  : undefined
-              }
-              className="apple-button-primary h-8 px-3 text-xs flex items-center gap-1.5"
+              type="button"
+              disabled={isBulkOperating}
+              onClick={() => void executeBulkUninstallSelected()}
+              className="apple-button-destructive h-10 px-4 flex items-center gap-2 disabled:opacity-50"
             >
-              {isUpdating ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  {t("plugins.updates.updating")}
-                </>
-              ) : (
-                <>
-                  <Download className="w-3.5 h-3.5" />
-                  {t("plugins.updates.update")}
-                </>
-              )}
+              {isBulkOperating ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+              {t("installed_skills.bulk_uninstall")}
             </button>
-          )}
-          <button
-            onClick={onUninstall}
-            disabled={isAnyOperationPending}
-            aria-label={`${t("plugins.uninstall")}: ${plugin.name}`}
-            title={`${t("plugins.uninstall")}: ${plugin.name}`}
-            className="apple-button-destructive h-8 px-3 text-xs flex items-center gap-1.5 disabled:opacity-50"
-          >
-            {isUninstalling ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {t("plugins.uninstalling")}
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-3.5 h-3.5" />
-                {t("plugins.uninstall")}
-              </>
-            )}
-          </button>
-        </div>
-      </div>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
-      <div className="relative mb-4">
-        <p
-          title={plugin.description || undefined}
-          className="text-sm text-muted-foreground leading-5 h-[3.75rem] overflow-hidden [display:-webkit-box] [-webkit-line-clamp:3] [-webkit-box-orient:vertical]"
-        >
-          {plugin.description || t("plugins.noDescription")}
-        </p>
-      </div>
-
-      <div className="text-sm text-muted-foreground mb-4">
-        <span className="text-blue-500 font-medium">{t("plugins.repo")}</span>{" "}
-        <a
-          href={plugin.repository_url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-blue-500 hover:text-blue-600 transition-colors break-all"
-        >
-          {plugin.repository_url}
-        </a>
-      </div>
-
-      {installPath && (
-        <div className="pt-4 border-t border-border/60">
-          <div className="text-xs font-medium text-blue-500 mb-3">
-            {t("skills.installedPaths")} (1)
-          </div>
-          <div className="space-y-2">
-            <div className="flex items-center gap-3 p-3 bg-secondary/50 rounded-xl">
-              <button
-                onClick={async () => {
-                  try {
-                    await api.openSkillDirectory(installPath);
-                    appToast.success(t("skills.folder.opened"), { duration: 5000 });
-                  } catch (error: any) {
-                    appToast.error(
-                      t("skills.folder.openFailed", { error: error?.message || String(error) }),
-                      { duration: 5000 }
-                    );
+      {/* 托管的取消工具同步确认弹窗（全页共享单一实例） */}
+      <AlertDialog
+        open={pendingCancelSync !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingCancelSync(null);
+        }}
+      >
+        <AlertDialogContent className="max-w-sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("tool_icons.cancel_sync", "取消同步")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("tool_icons.cancel_sync_description", {
+                label: pendingCancelSync?.toolLabel ?? "",
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <button
+              className="px-4 py-2 text-sm rounded-md border hover:bg-muted/50 transition-colors"
+              onClick={() => setPendingCancelSync(null)}
+            >
+              {t("common.cancel", "取消")}
+            </button>
+            <button
+              className="px-4 py-2 text-sm rounded-md bg-red-500 text-white hover:bg-red-600 transition-colors"
+              onClick={() => {
+                if (pendingCancelSync) {
+                  const { skillId, toolId } = pendingCancelSync;
+                  setPendingCancelSync(null);
+                  const latestSkill = mergedInstalledSkills.find((item) => item.id === skillId);
+                  if (latestSkill) {
+                    void executeToggleSkillTool(latestSkill, toolId, true);
                   }
-                }}
-                aria-label={`${t("skills.folder.opened")}: ${installPath}`}
-                title={`${t("skills.folder.opened")}: ${installPath}`}
-                className="text-blue-500 hover:text-blue-600 transition-colors"
-              >
-                <FolderOpen className="w-4 h-4" />
-              </button>
-              <span className="text-sm text-muted-foreground truncate" title={installPath}>
-                {installPath}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
+                }
+              }}
+            >
+              {t("tool_icons.remove_sync", "移除同步")}
+            </button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
-  );
-}
-
-interface UpdateConfirmDialogProps {
-  open: boolean;
-  onClose: () => void;
-  onConfirm: (forceOverwrite: boolean) => void;
-  isConfirming: boolean;
-  report: SecurityReport | null;
-  conflicts: string[];
-  skillName: string;
-}
-
-function UpdateConfirmDialog({
-  open,
-  onClose,
-  onConfirm,
-  isConfirming,
-  report,
-  conflicts,
-  skillName,
-}: UpdateConfirmDialogProps) {
-  const { t } = useTranslation();
-  const [forceOverwrite, setForceOverwrite] = useState(false);
-  const hasConflicts = conflicts.length > 0;
-  const confirmTone = !report
-    ? "primary"
-    : report.score < 50 || report.blocked
-      ? "destructive"
-      : report.partial_scan || report.score < 70
-        ? "warning"
-        : "primary";
-
-  return (
-    <SkillSecurityDialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-      title={t("skills.installedPage.updateScanResult")}
-      skillName={skillName}
-      preparingLabel={t("skills.installedPage.preparingUpdate")}
-      report={report}
-      issuePreviewCount={5}
-      contentClassName="max-w-2xl max-h-[80vh]"
-      leadContent={
-        <>
-          <div className="rounded-lg bg-primary/10 p-3">
-            <div className="flex items-center gap-2 text-sm text-primary">
-              <Lightbulb className="h-4 w-4" />
-              {t("skills.installedPage.updateTip")}
-            </div>
-          </div>
-
-          {hasConflicts && (
-            <div className="rounded-lg border border-warning/30 bg-warning/10 p-4">
-              <div className="mb-1 font-medium text-warning">
-                {t("skills.installedPage.conflictDetected")}
-              </div>
-              <div className="mb-2 text-sm text-muted-foreground">
-                {t("skills.installedPage.conflictDescription")}
-              </div>
-              <ul className="max-h-32 space-y-1 overflow-y-auto text-xs text-warning">
-                {conflicts.slice(0, 10).map((conflict, idx) => (
-                  <li key={idx}>• {conflict}</li>
-                ))}
-                {conflicts.length > 10 && (
-                  <li className="text-muted-foreground">
-                    ... {t("skills.installedPage.andMore", { count: conflicts.length - 10 })}
-                  </li>
-                )}
-              </ul>
-              <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-lg bg-card p-2">
-                <input
-                  type="checkbox"
-                  checked={forceOverwrite}
-                  onChange={(event) => setForceOverwrite(event.target.checked)}
-                  className="h-4 w-4 rounded"
-                />
-                <span className="text-sm">{t("skills.installedPage.forceOverwrite")}</span>
-              </label>
-            </div>
-          )}
-        </>
-      }
-      footer={
-        <>
-          <AlertDialogCancel onClick={onClose} disabled={isConfirming}>
-            {t("skills.marketplace.install.cancel")}
-          </AlertDialogCancel>
-          <SkillSecurityDialogConfirmButton
-            onClick={() => onConfirm(forceOverwrite)}
-            disabled={Boolean(report?.blocked) || (hasConflicts && !forceOverwrite)}
-            isLoading={isConfirming}
-            loadingLabel={t("skills.installedPage.applyingUpdate")}
-            label={
-              report?.partial_scan
-                ? t("skills.installedPage.continueUpdate")
-                : t("skills.marketplace.install.continue")
-            }
-            tone={confirmTone}
-          />
-        </>
-      }
-    />
   );
 }

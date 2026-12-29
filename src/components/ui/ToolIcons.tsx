@@ -1,17 +1,16 @@
-import { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Network, Loader2, FolderOpen } from "lucide-react";
-import type { FC, SVGProps } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "@/lib/api";
+import { appToast } from "@/lib/toast";
 import { useAgentTools } from "@/lib/agent-tools";
-
-type IconComponent = FC<SVGProps<SVGSVGElement> & { size?: number }>;
-
-// 直接导入各图标的 Color 变体，避免 TS 对 CompoundedIcon 属性推断的限制
-import ClaudeCodeColor from "@lobehub/icons/es/ClaudeCode/components/Color";
-import CodexColor from "@lobehub/icons/es/Codex/components/Color";
-import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
-import OpenCodeMono from "@lobehub/icons/es/OpenCode/components/Mono";
+import {
+  AntigravityIcon,
+  ClaudeCodeIcon,
+  CodexIcon,
+  OpenCodeIcon,
+  type BrandIconProps,
+} from "@/components/icons/BrandIcons";
 import {
   AlertDialog,
   AlertDialogContent,
@@ -21,20 +20,21 @@ import {
   AlertDialogTitle,
 } from "./alert-dialog";
 
+type IconComponent = React.FC<BrandIconProps>;
+
 interface ToolIconsProps {
-  /** 当前展示为已激活的工具 id 列表（如 ["agents","claude-code","codex"]） */
   activeToolIds: string[];
-  /** 是否为本地直放 skill（本地 skill 只展示、不可操作） */
   isLocalOnly?: boolean;
-  /** 点击图标触发：toolId, active → void */
   onToggle: (toolId: string, active: boolean) => void;
-  /** 是否正在操作（禁用交互） */
   disabled?: boolean;
-  /** 当前正在切换的 toolId（显示 loading） */
   pendingToolId?: string | null;
+  /** 父级预计算的 toolId -> 目录路径映射，传入后避免每张卡片重复订阅 useAgentTools */
+  toolPathMap?: ReadonlyMap<string, string>;
+  /** 父级托管的取消同步确认回调，传入后避免每张卡片挂载独立 AlertDialog */
+  onRequestCancelSync?: (toolId: string, toolLabel: string) => void;
 }
 
-interface ToolDef {
+export interface ToolDef {
   id: string;
   label: string;
   Icon: IconComponent;
@@ -42,63 +42,86 @@ interface ToolDef {
   bg: string;
 }
 
-const TOOLS: ToolDef[] = [
+export const AGENT_TOOL_DEFS: ToolDef[] = [
   {
     id: "claude-code",
     label: "Claude Code",
-    Icon: ClaudeCodeColor as IconComponent,
+    Icon: ClaudeCodeIcon,
     color: "#D97757",
     bg: "#D9775715",
   },
   {
     id: "codex",
     label: "Codex",
-    Icon: CodexColor as IconComponent,
+    Icon: CodexIcon,
     color: "#4d9de0",
     bg: "#4d9de015",
   },
   {
     id: "antigravity",
     label: "Antigravity",
-    Icon: AntigravityColor as IconComponent,
+    Icon: AntigravityIcon,
     color: "#8b5cf6",
     bg: "#8b5cf615",
   },
   {
     id: "opencode",
     label: "OpenCode",
-    Icon: OpenCodeMono as IconComponent,
+    Icon: OpenCodeIcon,
     color: "#374151",
     bg: "#37415115",
   },
 ];
 
-async function openToolDir(path: string) {
-  await api.openSkillDirectory(path);
+async function openToolDir(path: string, formatError: (error: string) => string) {
+  try {
+    await api.openSkillDirectory(path);
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    appToast.error(formatError(msg));
+  }
 }
 
-export function ToolIcons({
+export function buildToolPathMap(
+  agentTools: Array<{ id: string; present: boolean; path?: string | null }>
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const tool of agentTools) {
+    if (tool.present && tool.path) {
+      map.set(tool.id, tool.path);
+    }
+  }
+  return map;
+}
+
+function ToolIconsFallbackPathMap(props: Omit<ToolIconsProps, "toolPathMap">) {
+  const { data: agentTools = [] } = useAgentTools();
+  const toolPathMap = useMemo(() => buildToolPathMap(agentTools), [agentTools]);
+  return <ToolIconsInner {...props} toolPathMap={toolPathMap} />;
+}
+
+const ToolIconsInner = React.memo(function ToolIconsInner({
   activeToolIds,
   isLocalOnly = false,
   onToggle,
   disabled = false,
   pendingToolId = null,
-}: ToolIconsProps) {
+  toolPathMap,
+  onRequestCancelSync,
+}: ToolIconsProps & { toolPathMap: ReadonlyMap<string, string> }) {
   const [confirmTarget, setConfirmTarget] = useState<ToolDef | null>(null);
   const { t } = useTranslation();
-  const { data: agentTools = [] } = useAgentTools();
-  const toolPathMap = new Map(
-    agentTools.filter((t) => t.present && t.path).map((t) => [t.id, t.path])
-  );
   const agentsPath = toolPathMap.get("agents");
 
   function handleClick(tool: ToolDef, active: boolean) {
     if (disabled) return;
     if (active) {
-      // 取消链接 → 需要确认
-      setConfirmTarget(tool);
+      if (onRequestCancelSync) {
+        onRequestCancelSync(tool.id, tool.label);
+      } else {
+        setConfirmTarget(tool);
+      }
     } else {
-      // 新增同步 → 直接执行
       onToggle(tool.id, false);
     }
   }
@@ -111,7 +134,6 @@ export function ToolIcons({
         </div>
         <div className="flex flex-wrap gap-2">
           {activeToolIds.includes("agents") ? (
-            /* 已在通用目录 — 静态徽章 + 始终显示打开目录按钮 */
             <div className="flex items-center">
               <div
                 className={`flex items-center px-2 py-1.5 border border-emerald-500/50 bg-emerald-500/10 text-emerald-500
@@ -123,7 +145,11 @@ export function ToolIcons({
               {agentsPath && (
                 <button
                   type="button"
-                  onClick={() => openToolDir(agentsPath)}
+                  onClick={() =>
+                    void openToolDir(agentsPath, (error) =>
+                      t("skills.folder.openFailed", { error })
+                    )
+                  }
                   title={t("tool_icons.open_dir", { path: agentsPath })}
                   className="h-full px-1.5 py-1.5 rounded-r-lg border border-emerald-500/50 bg-emerald-500/10 text-emerald-600 hover:text-emerald-700 transition-colors"
                 >
@@ -132,7 +158,6 @@ export function ToolIcons({
               )}
             </div>
           ) : isLocalOnly ? (
-            /* 本地 skill 尚未提升 — 可点击的非激活按钮 */
             <div className="flex items-center">
               <button
                 type="button"
@@ -158,7 +183,11 @@ export function ToolIcons({
               {agentsPath && (
                 <button
                   type="button"
-                  onClick={() => openToolDir(agentsPath)}
+                  onClick={() =>
+                    void openToolDir(agentsPath, (error) =>
+                      t("skills.folder.openFailed", { error })
+                    )
+                  }
                   title={t("tool_icons.open_dir", { path: agentsPath })}
                   className="h-full px-1.5 py-1.5 rounded-r-lg border border-border/60 opacity-50 hover:opacity-80 transition-colors"
                 >
@@ -168,7 +197,7 @@ export function ToolIcons({
             </div>
           ) : null}
 
-          {TOOLS.map((tool) => {
+          {AGENT_TOOL_DEFS.map((tool) => {
             const active = activeToolIds.includes(tool.id);
             const isPending = pendingToolId === tool.id;
             const interactionDisabled = disabled || isPending;
@@ -219,7 +248,9 @@ export function ToolIcons({
                 {toggleBtn}
                 <button
                   type="button"
-                  onClick={() => openToolDir(toolPath!)}
+                  onClick={() =>
+                    void openToolDir(toolPath!, (error) => t("skills.folder.openFailed", { error }))
+                  }
                   title={t("tool_icons.open_dir", { path: toolPath })}
                   className={`h-full px-1.5 py-1.5 rounded-r-lg border transition-colors
                     ${active ? "" : "border-border/60 opacity-50 hover:opacity-80"}`}
@@ -239,41 +270,49 @@ export function ToolIcons({
         </div>
       </div>
 
-      {/* 取消同步确认对话框 */}
-      <AlertDialog
-        open={!!confirmTarget}
-        onOpenChange={(open) => {
-          if (!open) setConfirmTarget(null);
-        }}
-      >
-        <AlertDialogContent className="max-w-sm">
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("tool_icons.cancel_sync", "取消同步")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("tool_icons.cancel_sync_description", { label: confirmTarget?.label ?? "" })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <button
-              className="px-4 py-2 text-sm rounded-md border hover:bg-muted/50 transition-colors"
-              onClick={() => setConfirmTarget(null)}
-            >
-              {t("common.cancel", "取消")}
-            </button>
-            <button
-              className="px-4 py-2 text-sm rounded-md bg-red-500 text-white hover:bg-red-600 transition-colors"
-              onClick={() => {
-                if (confirmTarget) {
-                  onToggle(confirmTarget.id, true);
-                  setConfirmTarget(null);
-                }
-              }}
-            >
-              {t("tool_icons.remove_sync", "移除同步")}
-            </button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {!onRequestCancelSync && (
+        <AlertDialog
+          open={!!confirmTarget}
+          onOpenChange={(open) => {
+            if (!open) setConfirmTarget(null);
+          }}
+        >
+          <AlertDialogContent className="max-w-sm">
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("tool_icons.cancel_sync", "取消同步")}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {t("tool_icons.cancel_sync_description", { label: confirmTarget?.label ?? "" })}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <button
+                className="px-4 py-2 text-sm rounded-md border hover:bg-muted/50 transition-colors"
+                onClick={() => setConfirmTarget(null)}
+              >
+                {t("common.cancel", "取消")}
+              </button>
+              <button
+                className="px-4 py-2 text-sm rounded-md bg-red-500 text-white hover:bg-red-600 transition-colors"
+                onClick={() => {
+                  if (confirmTarget) {
+                    onToggle(confirmTarget.id, true);
+                    setConfirmTarget(null);
+                  }
+                }}
+              >
+                {t("tool_icons.remove_sync", "移除同步")}
+              </button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </>
   );
-}
+});
+
+export const ToolIcons = React.memo(function ToolIcons(props: ToolIconsProps) {
+  if (props.toolPathMap) {
+    return <ToolIconsInner {...props} toolPathMap={props.toolPathMap} />;
+  }
+  return <ToolIconsFallbackPathMap {...props} />;
+});

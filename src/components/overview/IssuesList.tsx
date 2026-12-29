@@ -1,7 +1,6 @@
 import { hasIncompleteScan } from "@/lib/security-utils";
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   FolderOpen,
   Trash2,
@@ -14,9 +13,10 @@ import {
   CheckCircle,
 } from "lucide-react";
 import type { SkillScanResult } from "@/types/security";
-import type { Plugin } from "@/types";
 import { SecurityDetailDialog } from "../SecurityDetailDialog";
-import { api } from "@/lib/api";
+import { SkillUninstallConfirmDialog } from "../SkillUninstallConfirmDialog";
+import { useUninstallSkill } from "@/hooks/useSkills";
+import { useUninstallPlugin } from "@/hooks/usePlugins";
 import { appToast } from "@/lib/toast";
 
 interface IssuesListProps {
@@ -72,9 +72,11 @@ export const IssuesList = React.memo(function IssuesList({
   onOpenDirectory,
 }: IssuesListProps) {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
   const [expandedSkills, setExpandedSkills] = useState<Set<string>>(new Set());
   const [selectedSkill, setSelectedSkill] = useState<SkillScanResult | null>(null);
+  const [pendingUninstall, setPendingUninstall] = useState<
+    (SkillScanResult & { kind: "skill" | "plugin"; local_path?: string }) | null
+  >(null);
 
   const toggleExpanded = (skillId: string) => {
     setExpandedSkills((prev) => {
@@ -85,47 +87,30 @@ export const IssuesList = React.memo(function IssuesList({
     });
   };
 
-  const uninstallMutation = useMutation({
-    mutationFn: async (skillId: string) => api.uninstallSkill(skillId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["skills", "installed"] });
-      queryClient.invalidateQueries({ queryKey: ["skills"] });
-      queryClient.invalidateQueries({ queryKey: ["scanResults"] });
-      appToast.success(t("skills.toast.uninstalled"), { duration: 3000 });
-    },
-    onError: (error: Error) => {
-      appToast.error(t("skills.toast.uninstallFailed") + `: ${error.message}`, { duration: 4000 });
-    },
-  });
+  const uninstallMutation = useUninstallSkill();
+  const uninstallPluginMutation = useUninstallPlugin();
 
-  const uninstallPluginMutation = useMutation({
-    mutationFn: async (pluginId: string) => api.uninstallPlugin(pluginId),
-    onSuccess: (result, pluginId) => {
-      if (result.success) {
-        queryClient.setQueriesData<Plugin[]>({ queryKey: ["plugins"] }, (prev) => {
-          if (!prev) return prev;
-          return prev.map((plugin) =>
-            plugin.id === pluginId
-              ? {
-                  ...plugin,
-                  installed: false,
-                  installed_at: undefined,
-                  install_status: "uninstalled",
-                }
-              : plugin
-          );
-        });
+  const handleConfirmUninstall = async () => {
+    if (!pendingUninstall) return;
+    const target = pendingUninstall;
+    try {
+      if (target.kind === "skill") {
+        await uninstallMutation.mutateAsync(target.skill_id);
+        appToast.success(t("skills.toast.uninstalled"), { duration: 3000 });
+      } else {
+        const result = await uninstallPluginMutation.mutateAsync(target.skill_id);
+        if (result.success) {
+          appToast.success(t("plugins.toast.uninstalled"), { duration: 3000 });
+        } else {
+          appToast.error(t("plugins.toast.uninstallFailed"), { duration: 4000 });
+        }
       }
-      queryClient.invalidateQueries({ queryKey: ["plugins"], refetchType: "active" });
-      queryClient.invalidateQueries({ queryKey: ["scanResults"] });
-      appToast.success(t("plugins.toast.uninstalled"), { duration: 3000 });
-    },
-    onError: (error: Error) => {
-      appToast.error(t("plugins.toast.uninstallFailed") + `: ${error.message}`, {
-        duration: 4000,
-      });
-    },
-  });
+    } catch {
+      // 错误提示由对应 hook 的 onError 统一处理
+    } finally {
+      setPendingUninstall(null);
+    }
+  };
 
   if (issues.length === 0) return null;
 
@@ -197,6 +182,15 @@ export const IssuesList = React.memo(function IssuesList({
               </div>
 
               <div className="flex gap-2">
+                {(issue.report.issues.length > 0 || incomplete) && (
+                  <button
+                    onClick={() => setSelectedSkill(issue)}
+                    className="apple-button-secondary h-8 px-3 text-xs flex items-center gap-1.5"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{t("overview.issues.viewFullReport")}</span>
+                  </button>
+                )}
                 <button
                   onClick={() => onOpenDirectory(issue)}
                   className="apple-button-secondary h-8 px-3 text-xs flex items-center gap-1.5"
@@ -205,11 +199,7 @@ export const IssuesList = React.memo(function IssuesList({
                   <span className="hidden sm:inline">{t("overview.issues.openDirectory")}</span>
                 </button>
                 <button
-                  onClick={() =>
-                    issue.kind === "skill"
-                      ? uninstallMutation.mutate(issue.skill_id)
-                      : uninstallPluginMutation.mutate(issue.skill_id)
-                  }
+                  onClick={() => setPendingUninstall(issue)}
                   disabled={uninstallMutation.isPending || uninstallPluginMutation.isPending}
                   className="apple-button-destructive h-8 px-3 text-xs flex items-center gap-1.5"
                 >
@@ -221,9 +211,20 @@ export const IssuesList = React.memo(function IssuesList({
 
             <div className="mt-4">
               {issue.report.issues.length === 0 ? (
-                <div className="flex items-center gap-2 text-sm text-green-600">
-                  <CheckCircle className="w-4 h-4" />
-                  <span>{t("overview.issues.skillSafe")}</span>
+                <div className="flex items-center justify-between gap-2 text-sm text-green-600">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle className="w-4 h-4" />
+                    <span>{t("overview.issues.skillSafe")}</span>
+                  </div>
+                  {incomplete && (
+                    <button
+                      onClick={() => setSelectedSkill(issue)}
+                      className="text-sm text-blue-500 hover:text-blue-600 font-medium flex items-center gap-1.5 transition-colors"
+                    >
+                      <span>{t("overview.issues.viewFullReport")}</span>
+                      <Eye className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               ) : !isExpanded ? (
                 <button
@@ -256,7 +257,7 @@ export const IssuesList = React.memo(function IssuesList({
                         t("overview.issues.found", {
                           count: issue.report.issues.length,
                           breakdown: "",
-                        }).split("：")[0]
+                        }).split(/[:：]/)[0]
                       }
                     </span>
                     <ChevronUp className="w-4 h-4 text-blue-500 group-hover:-translate-y-0.5 transition-transform" />
@@ -296,15 +297,13 @@ export const IssuesList = React.memo(function IssuesList({
                     );
                   })}
 
-                  {issue.report.issues.length > 3 && (
-                    <button
-                      onClick={() => setSelectedSkill(issue)}
-                      className="text-sm text-blue-500 hover:text-blue-600 font-medium flex items-center gap-1.5 transition-colors"
-                    >
-                      <span>{t("overview.issues.viewFullReport")}</span>
-                      <Eye className="w-4 h-4" />
-                    </button>
-                  )}
+                  <button
+                    onClick={() => setSelectedSkill(issue)}
+                    className="text-sm text-blue-500 hover:text-blue-600 font-medium flex items-center gap-1.5 transition-colors"
+                  >
+                    <span>{t("overview.issues.viewFullReport")}</span>
+                    <Eye className="w-4 h-4" />
+                  </button>
                 </div>
               )}
             </div>
@@ -316,6 +315,33 @@ export const IssuesList = React.memo(function IssuesList({
         result={selectedSkill}
         open={selectedSkill !== null}
         onClose={() => setSelectedSkill(null)}
+      />
+
+      <SkillUninstallConfirmDialog
+        open={pendingUninstall !== null}
+        skillName={pendingUninstall?.skill_name ?? ""}
+        operationCount={1}
+        pathCount={1}
+        isConfirming={uninstallMutation.isPending || uninstallPluginMutation.isPending}
+        labels={{
+          title: t("skills.installedPage.uninstallDialog.title"),
+          description: t("skills.installedPage.uninstallDialog.description", {
+            name: pendingUninstall?.skill_name ?? "",
+          }),
+          impact: t("skills.installedPage.uninstallDialog.impact", {
+            records: 1,
+            paths: 1,
+          }),
+          cancel: t("common.cancel"),
+          confirm: t("overview.issues.uninstall"),
+          confirming: t("skills.uninstalling"),
+        }}
+        onCancel={() => {
+          if (!uninstallMutation.isPending && !uninstallPluginMutation.isPending) {
+            setPendingUninstall(null);
+          }
+        }}
+        onConfirm={() => void handleConfirmUninstall()}
       />
     </div>
   );

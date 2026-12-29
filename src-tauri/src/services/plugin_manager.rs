@@ -1,7 +1,7 @@
 use crate::i18n::validate_locale;
 use crate::models::{
     FeaturedMarketplace, FeaturedMarketplaceOwner, FeaturedMarketplacesConfig, LocalizedText,
-    Plugin, Repository, SecurityLevel, SecurityReport, Skill, LOCAL_REPOSITORY_URL,
+    Plugin, Repository, SecurityLevel, SecurityReport, LOCAL_REPOSITORY_URL,
 };
 use crate::security::{scan_directory, ScanOptions};
 use crate::services::claude_cli::{ClaudeCli, ClaudeCommand};
@@ -10,12 +10,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use which::which;
 
 fn require_prepared_plugin(plugin: &Plugin) -> Result<()> {
@@ -361,154 +359,77 @@ struct ClaudePluginListWithAvailable {
     available: Vec<ClaudeAvailablePluginEntry>,
 }
 
+/// 只读 `--json` 类 Claude CLI 查询使用非 PTY 标准管道异步执行，
+/// 清除继承的 CLAUDECODE/CLAUDE_CODE_* 嵌套会话变量，并严格校验零退出码。
+async fn run_claude_readonly(
+    cli_command: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String> {
+    let output = super::process::run_command_timeout_with_env_remove(
+        Path::new(cli_command),
+        args,
+        &[("NO_COLOR", "1"), ("CI", "1")],
+        &["CLAUDECODE", "CLAUDE_CODE_"],
+        timeout,
+        4 * 1024 * 1024,
+    )
+    .await
+    .context("执行 Claude CLI 只读查询失败")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let summary: String = stderr.lines().take(3).collect::<Vec<_>>().join(" ");
+        anyhow::bail!(
+            "Claude CLI 只读查询返回非零退出码 ({:?}): {}",
+            output.status.code(),
+            summary
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 pub struct PluginManager {
     db: Arc<Database>,
-    github: GitHubService,
+    github: Arc<GitHubService>,
 }
 
 impl PluginManager {
     pub fn new(db: Arc<Database>) -> Self {
-        Self {
-            db,
-            github: GitHubService::new(),
-        }
+        Self::with_github(db, Arc::new(GitHubService::new()))
     }
 
-    pub fn scan_cached_repository_plugins(
+    pub fn with_github(db: Arc<Database>, github: Arc<GitHubService>) -> Self {
+        Self { db, github }
+    }
+
+    /// 将 CLI 查得的 marketplaces 与已安装插件列表对账写入 DB
+    fn reconcile_claude_installed_state(
         &self,
-        cache_path: &Path,
-        repo_url: &str,
-    ) -> Result<Vec<Plugin>> {
-        let repo_root = find_repo_root(cache_path)?;
-        let manifest = match read_marketplace_manifest(&repo_root) {
-            Ok(Some(manifest)) => manifest,
-            Ok(None) => return Ok(Vec::new()),
-            Err(e) => {
-                log::warn!("读取 marketplace.json 失败: {}", e);
-                return Ok(Vec::new());
-            }
-        };
-
-        let existing_plugins = self.db.get_plugins().unwrap_or_default();
-
-        let mut plugins = Vec::new();
-        for entry in manifest.plugins {
-            let source = entry.source.to_display();
-            let plugin_manifest = entry
-                .source
-                .local_path_source()
-                .and_then(|local_source| resolve_source_path(&repo_root, &local_source).ok())
-                .and_then(|source_path| read_plugin_manifest(&source_path).ok());
-            let name = plugin_manifest
-                .as_ref()
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| entry.name.clone());
-
-            let mut plugin = Plugin::new(
-                name,
-                repo_url.to_string(),
-                manifest.name.clone(),
-                source.clone(),
-            );
-
-            plugin.description = plugin_manifest
-                .as_ref()
-                .and_then(|m| m.description.clone())
-                .or(entry.description.clone());
-            plugin.version = plugin_manifest
-                .as_ref()
-                .and_then(|m| m.version.clone())
-                .or(entry.version.clone());
-            plugin.author = plugin_manifest
-                .as_ref()
-                .and_then(|m| m.author.as_ref().and_then(|a| a.to_display()))
-                .or(entry.author.as_ref().and_then(|a| a.to_display()));
-
-            // 不再要求 plugin.json 存在，marketplace.json 里的 plugins 条目足够 Claude Code CLI 安装
-
-            if let Some(existing) = find_existing_plugin(&existing_plugins, &plugin) {
-                plugin.merge_existing(existing);
-            }
-
-            plugins.push(plugin);
-        }
-
-        Ok(plugins)
-    }
-
-    /// 同步 Claude Code CLI 的本地安装状态（用于识别非本程序安装的 plugins/marketplaces）。
-    ///
-    /// 原则：不直接读写 Claude 的缓存目录，仅通过 CLI `list --json` 获取状态并落库。
-    pub async fn sync_claude_installed_state(&self, claude_command: Option<String>) -> Result<()> {
-        let Some(cli_command) = resolve_claude_command(claude_command)? else {
-            // 未安装 Claude CLI 时，跳过同步，保持 DB 原样
-            log::debug!("未找到 Claude Code CLI，跳过 plugins 同步");
-            return Ok(());
-        };
-
-        let claude_cli = ClaudeCli::new(cli_command);
-        let commands = vec![
-            ClaudeCommand {
-                args: vec![
-                    "plugin".to_string(),
-                    "marketplace".to_string(),
-                    "list".to_string(),
-                    "--json".to_string(),
-                ],
-                timeout: Duration::from_secs(15),
-            },
-            ClaudeCommand {
-                args: vec![
-                    "plugin".to_string(),
-                    "list".to_string(),
-                    "--json".to_string(),
-                ],
-                timeout: Duration::from_secs(15),
-            },
-        ];
-
-        let cli_result = claude_cli.run(&commands)?;
-        let marketplace_output = cli_result
-            .outputs
-            .get(0)
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-        let plugins_output = cli_result
-            .outputs
-            .get(1)
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-
-        let marketplaces: Vec<ClaudeMarketplaceListEntry> =
-            match parse_json_output(marketplace_output) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!(
-                        "解析 `claude plugin marketplace list --json` 失败，尝试解析文本输出: {}",
-                        e
-                    );
-                    parse_marketplace_list_text(marketplace_output)
-                        .into_iter()
-                        .map(|m| ClaudeMarketplaceListEntry {
-                            name: m.name,
-                            source: m.source,
-                            repo: m.repo,
-                            install_location: m.install_location,
-                        })
-                        .collect()
-                }
-            };
-        let installed_plugins: Vec<ClaudeInstalledPluginEntry> = parse_json_output(plugins_output)
-            .context("解析 `claude plugin list --json` 输出失败")?;
-
+        marketplaces: Vec<ClaudeMarketplaceListEntry>,
+        installed_plugins: Vec<ClaudeInstalledPluginEntry>,
+        marketplaces_known: bool,
+    ) -> Result<()> {
+        let existing_plugins = self
+            .db
+            .get_plugins()
+            .context("读取已缓存插件列表失败，中止状态同步")?;
         let mut marketplace_repo_url_by_name: HashMap<String, String> = HashMap::new();
+        for plugin in &existing_plugins {
+            if !plugin.marketplace_name.is_empty()
+                && !plugin.repository_url.is_empty()
+                && plugin.repository_url != LOCAL_REPOSITORY_URL
+            {
+                marketplace_repo_url_by_name
+                    .entry(plugin.marketplace_name.clone())
+                    .or_insert_with(|| plugin.repository_url.clone());
+            }
+        }
         for entry in marketplaces {
             if let Some(repo_url) = marketplace_repo_url(&entry) {
                 marketplace_repo_url_by_name.insert(entry.name, repo_url);
             }
         }
 
-        let existing_plugins = self.db.get_plugins().unwrap_or_default();
         let mut plugins_by_claude_id: HashMap<String, Plugin> = HashMap::new();
         for plugin in existing_plugins {
             if let Some(claude_id) = plugin.claude_id.clone() {
@@ -517,6 +438,7 @@ impl PluginManager {
         }
 
         let mut installed_claude_ids: HashSet<String> = HashSet::new();
+        let mut to_save = Vec::new();
 
         for entry in installed_plugins {
             installed_claude_ids.insert(entry.id.clone());
@@ -529,10 +451,18 @@ impl PluginManager {
                 }
             };
 
-            let repository_url = marketplace_repo_url_by_name
-                .get(&marketplace_name)
-                .cloned()
-                .unwrap_or_else(|| LOCAL_REPOSITORY_URL.to_string());
+            let known_repo_url = marketplace_repo_url_by_name.get(&marketplace_name).cloned();
+            if !marketplaces_known
+                && known_repo_url.is_none()
+                && !plugins_by_claude_id.contains_key(&entry.id)
+            {
+                log::warn!(
+                    "marketplace 列表查询失败，跳过未知来源插件 {} 的新建记录以避免误写 LOCAL_REPOSITORY_URL",
+                    entry.id
+                );
+                continue;
+            }
+            let repository_url = known_repo_url.unwrap_or_else(|| LOCAL_REPOSITORY_URL.to_string());
 
             let mut plugin = plugins_by_claude_id
                 .get(&entry.id)
@@ -559,7 +489,6 @@ impl PluginManager {
                 plugin.installed_at = parse_datetime(&entry.installed_at);
             }
 
-            // 让 UI 可以展示 marketplace 归属（外部安装时 DB 里没有可用清单）
             if plugin.marketplace_name.is_empty() {
                 plugin.marketplace_name = marketplace_name.clone();
             }
@@ -567,12 +496,16 @@ impl PluginManager {
                 plugin.name = plugin_name.clone();
             }
 
-            self.db.save_plugin(&plugin)?;
+            to_save.push(plugin);
         }
+        self.db.save_plugins_batch(&to_save)?;
 
         // 反向同步：DB 标记为 installed 但 CLI 已不存在 -> 标记为未安装。
-        // 只要 `claude plugin list --json` 成功解析，空列表也是权威状态。
-        let current_plugins = self.db.get_plugins().unwrap_or_default();
+        let current_plugins = self
+            .db
+            .get_plugins()
+            .context("读取当前插件列表失败，中止反向同步")?;
+        let mut to_clear = Vec::new();
         for plugin in current_plugins {
             let claude_id = match plugin.claude_id.as_deref() {
                 Some(v) => v,
@@ -582,39 +515,16 @@ impl PluginManager {
             if plugin.installed && !installed_claude_ids.contains(claude_id) {
                 let mut updated = plugin.clone();
                 clear_plugin_installation_state(&mut updated);
-                self.db.save_plugin(&updated)?;
+                to_clear.push(updated);
             }
         }
+        self.db.save_plugins_batch(&to_clear)?;
 
         Ok(())
     }
 
-    pub async fn get_claude_marketplaces(
-        &self,
-        claude_command: Option<String>,
-    ) -> Result<Vec<ClaudeMarketplace>> {
-        let Some(cli_command) = resolve_claude_command(claude_command)? else {
-            return Ok(Vec::new());
-        };
-
-        let claude_cli = ClaudeCli::new(cli_command);
-        let commands = vec![ClaudeCommand {
-            args: vec![
-                "plugin".to_string(),
-                "marketplace".to_string(),
-                "list".to_string(),
-                "--json".to_string(),
-            ],
-            timeout: Duration::from_secs(15),
-        }];
-
-        let cli_result = claude_cli.run(&commands)?;
-        let output = cli_result
-            .outputs
-            .first()
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-        let entries: Vec<ClaudeMarketplaceListEntry> = match parse_json_output(output) {
+    fn parse_marketplaces_entries(output: &str) -> Vec<ClaudeMarketplaceListEntry> {
+        match parse_json_output(output) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!(
@@ -631,7 +541,59 @@ impl PluginManager {
                     })
                     .collect()
             }
+        }
+    }
+
+    /// 同步 Claude Code CLI 的本地安装状态（并行非 PTY 只读查询）。
+    pub async fn sync_claude_installed_state(&self, claude_command: Option<String>) -> Result<()> {
+        let Some(cli_command) = resolve_claude_command(claude_command)? else {
+            log::debug!("未找到 Claude Code CLI，跳过 plugins 同步");
+            return Ok(());
         };
+
+        let (mp_res, pl_res) = tokio::join!(
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "marketplace", "list", "--json"],
+                Duration::from_secs(15),
+            ),
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "list", "--json"],
+                Duration::from_secs(15),
+            ),
+        );
+
+        let (marketplaces, marketplaces_known) = match mp_res {
+            Ok(output) => (Self::parse_marketplaces_entries(&output), true),
+            Err(e) => {
+                log::warn!("查询 `claude plugin marketplace list --json` 失败: {}", e);
+                (Vec::new(), false)
+            }
+        };
+        let plugins_output = pl_res?;
+
+        let installed_plugins: Vec<ClaudeInstalledPluginEntry> = parse_json_output(&plugins_output)
+            .context("解析 `claude plugin list --json` 输出失败")?;
+
+        self.reconcile_claude_installed_state(marketplaces, installed_plugins, marketplaces_known)
+    }
+
+    pub async fn get_claude_marketplaces(
+        &self,
+        claude_command: Option<String>,
+    ) -> Result<Vec<ClaudeMarketplace>> {
+        let Some(cli_command) = resolve_claude_command(claude_command)? else {
+            return Ok(Vec::new());
+        };
+
+        let output = run_claude_readonly(
+            &cli_command,
+            &["plugin", "marketplace", "list", "--json"],
+            Duration::from_secs(15),
+        )
+        .await?;
+        let entries = Self::parse_marketplaces_entries(&output);
 
         Ok(entries
             .into_iter()
@@ -646,36 +608,58 @@ impl PluginManager {
     }
 
     /// 检查已安装 plugins 的更新：返回 Vec<(plugin_db_id, latest_version)>
+    /// 并行执行一次 `marketplace list --json` 与一次 `plugin list --json --available`，
+    /// 同步 DB 状态后直接比较版本，避免重复 3 次启停 Claude CLI。
     pub async fn check_plugins_updates(
         &self,
         claude_command: Option<String>,
     ) -> Result<Vec<(String, String)>> {
-        self.sync_claude_installed_state(claude_command.clone())
-            .await?;
-
         let Some(cli_command) = resolve_claude_command(claude_command)? else {
             return Ok(Vec::new());
         };
 
-        let claude_cli = ClaudeCli::new(cli_command);
-        let commands = vec![ClaudeCommand {
-            args: vec![
-                "plugin".to_string(),
-                "list".to_string(),
-                "--json".to_string(),
-                "--available".to_string(),
-            ],
-            timeout: Duration::from_secs(30),
-        }];
+        let (mp_res, list_res) = tokio::join!(
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "marketplace", "list", "--json"],
+                Duration::from_secs(15),
+            ),
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "list", "--json", "--available"],
+                Duration::from_secs(30),
+            ),
+        );
 
-        let cli_result = claude_cli.run(&commands)?;
-        let output = cli_result
-            .outputs
-            .first()
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-        let payload = parse_claude_plugin_list_with_available(output)
+        let (marketplaces, marketplaces_known) = match mp_res {
+            Ok(output) => (Self::parse_marketplaces_entries(&output), true),
+            Err(e) => {
+                log::warn!("查询 `claude plugin marketplace list --json` 失败: {}", e);
+                (Vec::new(), false)
+            }
+        };
+        let list_output = list_res?;
+        let payload = parse_claude_plugin_list_with_available(&list_output)
             .context("解析 `claude plugin list --json --available` 输出失败")?;
+
+        let installed_for_sync: Vec<ClaudeInstalledPluginEntry> = payload
+            .installed
+            .iter()
+            .map(|e| ClaudeInstalledPluginEntry {
+                id: e.id.clone(),
+                version: e.version.clone(),
+                scope: e.scope.clone(),
+                enabled: e.enabled,
+                install_path: e.install_path.clone(),
+                installed_at: e.installed_at.clone(),
+                last_updated: e.last_updated.clone(),
+            })
+            .collect();
+        self.reconcile_claude_installed_state(
+            marketplaces,
+            installed_for_sync,
+            marketplaces_known,
+        )?;
 
         let mut available_versions: HashMap<String, String> = HashMap::new();
         for entry in payload.available {
@@ -686,7 +670,10 @@ impl PluginManager {
             }
         }
 
-        let current_plugins = self.db.get_plugins().unwrap_or_default();
+        let current_plugins = self
+            .db
+            .get_plugins()
+            .context("读取当前插件列表失败，无法对比更新")?;
         let mut plugins_by_claude_id: HashMap<String, Plugin> = HashMap::new();
         for plugin in current_plugins {
             if let Some(claude_id) = plugin.claude_id.clone() {
@@ -724,9 +711,7 @@ impl PluginManager {
     ) -> Result<PluginUpdateResult> {
         let plugin = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("未找到该插件")?;
 
         if !plugin.installed {
@@ -811,9 +796,7 @@ impl PluginManager {
         self.sync_claude_installed_state(claude_command).await?;
         let mut installed = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("PLUGIN_NOT_FOUND")?;
         let installed_path = installed
             .claude_install_path
@@ -839,58 +822,67 @@ impl PluginManager {
         })
     }
 
-    /// 检查 marketplace 更新：返回 Vec<(marketplace_name, latest_head_short_sha)>
+    /// 检查 marketplace 更新：并发异步 git（Semaphore(6)，30s 超时）
     pub async fn check_marketplaces_updates(
         &self,
         claude_command: Option<String>,
     ) -> Result<Vec<(String, String)>> {
-        if which("git").is_err() {
+        let Ok(git_path) = which("git") else {
             return Ok(Vec::new());
-        }
+        };
 
         let marketplaces = self.get_claude_marketplaces(claude_command).await?;
-        let mut updates = Vec::new();
+        let semaphore = Arc::new(Semaphore::new(6));
+        let mut tasks = Vec::new();
 
         for mp in marketplaces {
             let install_location = match mp.install_location.as_deref() {
-                Some(v) if !v.trim().is_empty() => v,
+                Some(v) if !v.trim().is_empty() => v.to_string(),
                 _ => continue,
             };
-
             let repo = match mp.repo.as_deref() {
                 Some(v) if !v.trim().is_empty() => v.trim(),
                 _ => continue,
             };
-
-            // 仅对 GitHub marketplace 做 HEAD 对比（owner/repo）
             let remote_url = if repo.starts_with("http://") || repo.starts_with("https://") {
                 repo.to_string()
             } else {
                 format!("https://github.com/{}.git", repo)
             };
 
-            let local_head = git_output(&["-C", install_location, "rev-parse", "HEAD"]).ok();
-            let remote_head = git_output(&["ls-remote", &remote_url, "HEAD"]).ok();
-            let (Some(local_head), Some(remote_head)) = (local_head, remote_head) else {
-                continue;
-            };
-
-            let local_head = local_head.trim().to_string();
-            let remote_head_full = remote_head
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if local_head.is_empty() || remote_head_full.is_empty() {
-                continue;
-            }
-
-            if remote_head_full != local_head {
-                let short = remote_head_full.chars().take(12).collect::<String>();
-                updates.push((mp.name, short));
-            }
+            let git_bin = git_path.clone();
+            let sem = Arc::clone(&semaphore);
+            let mp_name = mp.name;
+            tasks.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let local_args = ["-C", install_location.as_str(), "rev-parse", "HEAD"];
+                let remote_args = ["ls-remote", remote_url.as_str(), "HEAD"];
+                let (local_res, remote_res) = tokio::join!(
+                    git_output_async(&git_bin, &local_args),
+                    git_output_async(&git_bin, &remote_args),
+                );
+                let (Ok(local_head), Ok(remote_head)) = (local_res, remote_res) else {
+                    return None;
+                };
+                let local_head = local_head.trim();
+                let remote_head_full = remote_head.split_whitespace().next().unwrap_or("");
+                if local_head.is_empty() || remote_head_full.is_empty() {
+                    return None;
+                }
+                if remote_head_full != local_head {
+                    let short: String = remote_head_full.chars().take(12).collect();
+                    return Some((mp_name, short));
+                }
+                None
+            }));
         }
 
+        let mut updates = Vec::new();
+        for task in tasks {
+            if let Ok(Some(item)) = task.await {
+                updates.push(item);
+            }
+        }
         Ok(updates)
     }
 
@@ -937,17 +929,53 @@ impl PluginManager {
         &self,
         claude_command: Option<String>,
     ) -> Result<Vec<SkillPluginUpgradeCandidate>> {
-        // 嵌套调用必须继续传递经过白名单约束的“命令名”，不能把 which()
-        // 返回的绝对路径再次送入公开边界验证。
-        let nested_claude_command = claude_command.clone();
         let Some(cli_command) = resolve_claude_command(claude_command)? else {
             return Ok(Vec::new());
         };
 
-        // 拉取 marketplaces（用于给出 marketplace add 的 repo 参数）
-        let marketplaces = self.get_claude_marketplaces(nested_claude_command).await?;
+        // 并行非 PTY 拉取 marketplaces 与 plugin list --json --available（单次返回 installed + available）
+        let (mp_res, list_res) = tokio::join!(
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "marketplace", "list", "--json"],
+                Duration::from_secs(15),
+            ),
+            run_claude_readonly(
+                &cli_command,
+                &["plugin", "list", "--json", "--available"],
+                Duration::from_secs(30),
+            ),
+        );
+        let marketplaces: Vec<ClaudeMarketplace> = match mp_res {
+            Ok(output) => Self::parse_marketplaces_entries(&output)
+                .into_iter()
+                .map(|e| ClaudeMarketplace {
+                    repository_url: marketplace_repo_url(&e),
+                    name: e.name,
+                    source: e.source,
+                    repo: e.repo,
+                    install_location: e.install_location,
+                })
+                .collect(),
+            Err(e) => {
+                log::warn!("查询 `claude plugin marketplace list --json` 失败: {}", e);
+                Vec::new()
+            }
+        };
         let mut marketplace_repo_by_name: HashMap<String, (Option<String>, Option<String>)> =
             HashMap::new();
+        if let Ok(existing_plugins) = self.db.get_plugins() {
+            for p in existing_plugins {
+                if !p.marketplace_name.is_empty()
+                    && !p.repository_url.is_empty()
+                    && p.repository_url != LOCAL_REPOSITORY_URL
+                {
+                    marketplace_repo_by_name
+                        .entry(p.marketplace_name)
+                        .or_insert((None, Some(p.repository_url)));
+                }
+            }
+        }
         for mp in marketplaces {
             marketplace_repo_by_name.insert(
                 mp.name.clone(),
@@ -967,42 +995,10 @@ impl PluginManager {
             }
         }
 
-        // 拉取 installed plugins（用于过滤：已安装的不提示）
-        let claude_cli = ClaudeCli::new(cli_command.clone());
-        let installed_output = claude_cli.run(&[ClaudeCommand {
-            args: vec![
-                "plugin".to_string(),
-                "list".to_string(),
-                "--json".to_string(),
-            ],
-            timeout: Duration::from_secs(20),
-        }])?;
-        let installed_text = installed_output
-            .outputs
-            .first()
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-        let installed_plugins: Vec<ClaudeInstalledPluginEntry> = parse_json_output(installed_text)
-            .context("解析 `claude plugin list --json` 输出失败")?;
-        let installed_ids: HashSet<String> = installed_plugins.into_iter().map(|p| p.id).collect();
-
-        // 拉取 available plugins（用于匹配 skill->plugin）
-        let available_output = claude_cli.run(&[ClaudeCommand {
-            args: vec![
-                "plugin".to_string(),
-                "list".to_string(),
-                "--json".to_string(),
-                "--available".to_string(),
-            ],
-            timeout: Duration::from_secs(30),
-        }])?;
-        let available_text = available_output
-            .outputs
-            .first()
-            .map(|o| o.output.as_str())
-            .unwrap_or_default();
-        let payload = parse_claude_plugin_list_with_available(available_text)
+        let available_text = list_res?;
+        let payload = parse_claude_plugin_list_with_available(&available_text)
             .context("解析 `claude plugin list --json --available` 输出失败")?;
+        let installed_ids: HashSet<String> = payload.installed.into_iter().map(|p| p.id).collect();
 
         // 选择每个 name 的“最优 marketplace”作为推荐目标（优先官方 marketplace）
         let mut best_by_name: HashMap<String, ClaudeAvailablePluginEntry> = HashMap::new();
@@ -1033,11 +1029,10 @@ impl PluginManager {
             }
         }
 
-        let skills: Vec<Skill> = self.db.get_skills().unwrap_or_default();
-        let installed_skills = skills
-            .into_iter()
-            .filter(|s| s.installed)
-            .collect::<Vec<_>>();
+        let installed_skills = self
+            .db
+            .get_installed_skills_only()
+            .context("读取技能列表失败，无法计算升级候选")?;
 
         let mut candidates = Vec::new();
         for skill in installed_skills {
@@ -1180,7 +1175,10 @@ impl PluginManager {
         sync_installed_marketplaces: bool,
     ) -> Result<()> {
         let locale = validate_locale(locale);
-        let existing_plugins = self.db.get_plugins().unwrap_or_default();
+        let existing_plugins = self
+            .db
+            .get_plugins()
+            .context("读取已有插件清单失败，中止精选市场同步")?;
         let installed_marketplace_plugins = if sync_installed_marketplaces {
             self.load_installed_featured_marketplace_plugins(config, claude_command)
                 .await
@@ -1189,6 +1187,7 @@ impl PluginManager {
         };
 
         let mut featured_ids: HashSet<String> = HashSet::new();
+        let mut plugins_to_save: Vec<Plugin> = Vec::new();
 
         for category in &config.marketplace {
             for marketplace in &category.marketplaces {
@@ -1230,7 +1229,7 @@ impl PluginManager {
                             {
                                 if plugin.description.is_none() {
                                     plugin.description =
-                                        Some(localized_text(&config_entry.description, &locale));
+                                        Some(localized_text(&config_entry.description, locale));
                                 }
                                 if plugin.version.is_none() {
                                     plugin.version = config_entry.version.clone();
@@ -1270,7 +1269,7 @@ impl PluginManager {
                             );
 
                             plugin.discovery_source = Some("featured_marketplace".to_string());
-                            plugin.description = Some(localized_text(&entry.description, &locale));
+                            plugin.description = Some(localized_text(&entry.description, locale));
                             plugin.version = entry.version.clone();
                             plugin.author = entry
                                 .author
@@ -1291,11 +1290,13 @@ impl PluginManager {
                         plugin.merge_existing(existing);
                     }
 
-                    self.db.save_plugin(&plugin)?;
                     featured_ids.insert(plugin.id.clone());
+                    plugins_to_save.push(plugin);
                 }
             }
         }
+
+        self.db.save_plugins_batch(&plugins_to_save)?;
 
         for existing in existing_plugins {
             if existing.discovery_source.as_deref() != Some("featured_marketplace") {
@@ -1320,19 +1321,16 @@ impl PluginManager {
     ) -> Result<SecurityReport> {
         let plugin = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("未找到该插件")?;
 
-        let repositories = self.db.get_repositories()?;
-        let repo = match repositories.iter().find(|r| r.url == plugin.repository_url) {
-            Some(repo) => repo.clone(),
+        let repo = match self.db.get_repository_by_url(&plugin.repository_url)? {
+            Some(repo) => repo,
             None => {
                 let url = Repository::normalize_github_url(&plugin.repository_url)?;
-                let repo = Repository::new(url, plugin.marketplace_name.clone());
+                let repo = Repository::new(url.clone(), plugin.marketplace_name.clone());
                 self.db.add_repository(&repo)?;
-                repo
+                self.db.get_repository_by_url(&url)?.unwrap_or(repo)
             }
         };
 
@@ -1411,9 +1409,7 @@ impl PluginManager {
     ) -> Result<PluginInstallResult> {
         let plugin = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("未找到该插件")?;
 
         require_prepared_plugin(&plugin)?;
@@ -1603,9 +1599,7 @@ impl PluginManager {
     pub fn cancel_plugin_installation(&self, plugin_id: &str) -> Result<()> {
         let plugin = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("未找到该插件")?;
 
         // 只清除选中的单个 plugin 的 staging_path
@@ -1624,9 +1618,7 @@ impl PluginManager {
     ) -> Result<PluginUninstallResult> {
         let plugin = self
             .db
-            .get_plugins()?
-            .into_iter()
-            .find(|p| p.id == plugin_id)
+            .get_plugin_by_id(plugin_id)?
             .context("未找到该插件")?;
 
         if !plugin.installed {
@@ -1971,8 +1963,8 @@ fn parse_json_output<T: for<'de> Deserialize<'de>>(output: &str) -> Result<T> {
 }
 
 fn extract_json_payload(output: &str) -> Option<&str> {
-    let start = output.find(|c| c == '{' || c == '[')?;
-    let end = output.rfind(|c| c == '}' || c == ']')?;
+    let start = output.find(['{', '['])?;
+    let end = output.rfind(['}', ']'])?;
     if end < start {
         return None;
     }
@@ -2480,7 +2472,7 @@ fn parse_marketplace_list_text(output: &str) -> Vec<ClaudeMarketplace> {
         // Example:
         // Source: GitHub (anthropics/claude-plugins-official)
         // Source: URL (https://...)
-        let after = trimmed.splitn(2, ':').nth(1).unwrap_or("").trim();
+        let after = trimmed.split_once(':').map(|x| x.1).unwrap_or("").trim();
         if after.is_empty() {
             continue;
         }
@@ -2528,20 +2520,21 @@ fn default_marketplace_install_location(name: &str) -> Option<String> {
     )
 }
 
-fn git_output(args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        // 避免 GUI 程序在 Windows 上弹出 git 控制台窗口
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().context("执行 git 命令失败")?;
-    if !out.status.success() {
+async fn git_output_async(git_bin: &Path, args: &[&str]) -> Result<String> {
+    const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+    const MAX_GIT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+    let output = super::process::run_command_timeout(
+        git_bin,
+        args,
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        GIT_TIMEOUT,
+        MAX_GIT_OUTPUT_BYTES,
+    )
+    .await?;
+    if !output.status.success() {
         anyhow::bail!("git 命令返回非零状态");
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 fn parse_plugin_update_output(output: &str) -> String {
@@ -2905,14 +2898,7 @@ fn resolve_source_path(repo_root: &Path, source: &str) -> Result<PathBuf> {
 }
 
 fn find_repo_root(extract_dir: &Path) -> Result<PathBuf> {
-    for entry in std::fs::read_dir(extract_dir).context("无法读取解压目录")? {
-        let entry = entry.context("无法读取目录条目")?;
-        if entry.file_type()?.is_dir() {
-            return Ok(entry.path());
-        }
-    }
-
-    anyhow::bail!("未找到仓库根目录")
+    super::repo_cache::find_repo_root(extract_dir)
 }
 
 fn resolve_marketplace_plugins(

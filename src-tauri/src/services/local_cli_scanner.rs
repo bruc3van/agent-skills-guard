@@ -4,9 +4,8 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::LazyLock,
-    thread,
     time::Duration,
 };
 
@@ -471,18 +470,6 @@ struct PipShowOutput {
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-#[cfg(windows)]
-fn configure_background_command(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn configure_background_command(_command: &mut Command) {}
-
 fn run_command_stdout_timeout(command: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let output = spawn_command_timeout(command, args, timeout).ok()?;
     if !output.status.success() {
@@ -527,54 +514,22 @@ fn spawn_command_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<Output> {
-    if let Some(resolved) = resolve_command_path(command) {
-        let ext = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if ext == "cmd" || ext == "bat" {
-            let mut cmd = Command::new("cmd");
-            super::windows_command::validate_cmd_argument(&resolved.to_string_lossy())
-                .and_then(|_| {
-                    args.iter()
-                        .try_for_each(|arg| super::windows_command::validate_cmd_argument(arg))
-                })
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            cmd.arg("/d").arg("/c").arg(&resolved).args(args);
-            return command_output_timeout(cmd, timeout);
-        }
-        let mut cmd = Command::new(resolved);
-        cmd.args(args);
-        return command_output_timeout(cmd, timeout);
-    }
-    let mut command = Command::new(command);
-    command.args(args);
-    command_output_timeout(command, timeout)
+    let program = resolve_command_path(command).unwrap_or_else(|| PathBuf::from(command));
+    super::process::run_command_timeout_sync(
+        &program,
+        args,
+        &[],
+        timeout,
+        super::process::DEFAULT_MAX_OUTPUT_BYTES,
+    )
 }
 
-fn command_output_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
-    configure_background_command(&mut command);
-
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let start = std::time::Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "command timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+fn command_output_timeout(command: Command, timeout: Duration) -> std::io::Result<Output> {
+    super::process::run_std_command_timeout(
+        command,
+        timeout,
+        super::process::DEFAULT_MAX_OUTPUT_BYTES,
+    )
 }
 
 fn command_global_node_modules(command: &str) -> Option<PathBuf> {
@@ -1012,14 +967,50 @@ pub fn detect_version_for_manager(path: &Path, manager: &PackageManager) -> Opti
     }
 }
 
+pub fn binary_file_stat(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some((mtime, meta.len() as i64))
+}
+
 pub fn discover_local_cli_tools() -> Vec<LocalCliTool> {
-    let mut tools = Vec::new();
-    tools.extend(discover_npm_tools());
-    tools.extend(discover_pnpm_tools());
-    tools.extend(discover_pip_tools());
-    tools.extend(discover_brew_tools());
-    tools.extend(discover_scoop_choco_tools());
-    let native_tools = discover_known_native_cli_tools(&tools);
+    discover_local_cli_tools_with_cached_versions(&HashMap::new())
+}
+
+pub type CachedNativeVersions = HashMap<String, (Option<i64>, Option<i64>, Option<String>)>;
+
+/// 并发直读各包管理器元数据，并复用未变更 native 二进制的版本缓存。
+pub fn discover_local_cli_tools_with_cached_versions(
+    cached_versions: &CachedNativeVersions,
+) -> Vec<LocalCliTool> {
+    let (npm, pnpm, pip, brew, scoop_choco) = std::thread::scope(|s| {
+        let h_npm = s.spawn(discover_npm_tools);
+        let h_pnpm = s.spawn(discover_pnpm_tools);
+        let h_pip = s.spawn(discover_pip_tools);
+        let h_brew = s.spawn(discover_brew_tools);
+        let h_sc = s.spawn(discover_scoop_choco_tools);
+        (
+            h_npm.join().unwrap_or_default(),
+            h_pnpm.join().unwrap_or_default(),
+            h_pip.join().unwrap_or_default(),
+            h_brew.join().unwrap_or_default(),
+            h_sc.join().unwrap_or_default(),
+        )
+    });
+
+    let mut tools =
+        Vec::with_capacity(npm.len() + pnpm.len() + pip.len() + brew.len() + scoop_choco.len() + 8);
+    tools.extend(npm);
+    tools.extend(pnpm);
+    tools.extend(pip);
+    tools.extend(brew);
+    tools.extend(scoop_choco);
+    let native_tools = discover_known_native_cli_tools(&tools, cached_versions);
     tools.extend(native_tools);
     tools.sort_by(|a, b| a.id.cmp(&b.id));
     tools
@@ -1059,7 +1050,10 @@ const KNOWN_NATIVE_CLIS: &[KnownNativeCli] = &[
     },
 ];
 
-fn discover_known_native_cli_tools(existing: &[LocalCliTool]) -> Vec<LocalCliTool> {
+fn discover_known_native_cli_tools(
+    existing: &[LocalCliTool],
+    cached_versions: &CachedNativeVersions,
+) -> Vec<LocalCliTool> {
     let existing_ids = existing
         .iter()
         .map(|tool| tool.id.to_ascii_lowercase())
@@ -1094,8 +1088,17 @@ fn discover_known_native_cli_tools(existing: &[LocalCliTool]) -> Vec<LocalCliToo
             continue;
         };
 
-        let mut tool = LocalCliTool::new(spec.id, &path.to_string_lossy(), PackageManager::Native);
-        tool.current_version = detect_version_for_manager(&path, &PackageManager::Native);
+        let path_str = path.to_string_lossy().to_string();
+        let mut tool = LocalCliTool::new(spec.id, &path_str, PackageManager::Native);
+        // 二进制文件 (mtime, size) 未变化且 DB 已有版本号时直接复用，跳过 --version 子进程
+        let cached_version = binary_file_stat(&path).and_then(|(mtime, size)| {
+            cached_versions
+                .get(&path_str)
+                .filter(|(cm, cs, _)| *cm == Some(mtime) && *cs == Some(size))
+                .and_then(|(_, _, v)| v.clone())
+        });
+        tool.current_version =
+            cached_version.or_else(|| detect_version_for_manager(&path, &PackageManager::Native));
         tool.package_name = Some(spec.id.to_string());
         tool.description = Some(spec.description.to_string());
         if spec.id == "grok" {
@@ -1110,7 +1113,192 @@ fn discover_known_native_cli_tools(existing: &[LocalCliTool]) -> Vec<LocalCliToo
     tools
 }
 
+/// 直接扫描全局 node_modules 目录读取每个包的 package.json，无需执行 npm/pnpm ls -g 子进程。
+fn discover_node_tools_from_dir(
+    node_modules_root: &Path,
+    bin_dir: &Path,
+    manager: PackageManager,
+) -> Vec<LocalCliTool> {
+    let Ok(entries) = std::fs::read_dir(node_modules_root) else {
+        return vec![];
+    };
+    let mut dependencies = HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name.starts_with('@') {
+            if let Ok(scoped) = std::fs::read_dir(&path) {
+                for sub in scoped.flatten() {
+                    let sub_name = sub.file_name().to_string_lossy().to_string();
+                    if sub.path().join("package.json").is_file() {
+                        dependencies.insert(
+                            format!("{name}/{sub_name}"),
+                            PackageListEntry { version: None },
+                        );
+                    }
+                }
+            }
+        } else if path.join("package.json").is_file() {
+            dependencies.insert(name, PackageListEntry { version: None });
+        }
+    }
+    node_tools_from_dependencies(node_modules_root, bin_dir, dependencies, manager)
+}
+
+/// 实时定位所有存在的 npm 全局 `(node_modules, bin)` 目录：优先从当前活动 `which npm` 推导，
+/// 兼容 nvm / fnm / volta 等版本管理器及运行期新安装目录。
+fn locate_npm_global_dirs_all() -> Vec<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Ok(npm_bin) = which::which("npm") {
+        if let Some(bin_dir) = npm_bin.parent() {
+            if cfg!(windows) {
+                candidates.push((bin_dir.join("node_modules"), bin_dir.to_path_buf()));
+            } else if let Some(prefix) = bin_dir.parent() {
+                candidates.push((
+                    prefix.join("lib").join("node_modules"),
+                    bin_dir.to_path_buf(),
+                ));
+            }
+        }
+    }
+    if let Some(prefix) = std::env::var_os("NPM_CONFIG_PREFIX").map(PathBuf::from) {
+        if cfg!(windows) {
+            candidates.push((prefix.join("node_modules"), prefix));
+        } else {
+            candidates.push((prefix.join("lib").join("node_modules"), prefix.join("bin")));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let npm = appdata.join("npm");
+            candidates.push((npm.join("node_modules"), npm));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let npm = local.join("npm");
+            candidates.push((npm.join("node_modules"), npm));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let g = home.join(".npm-global");
+            candidates.push((g.join("lib").join("node_modules"), g.join("bin")));
+        }
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            let p = PathBuf::from(prefix);
+            candidates.push((p.join("lib").join("node_modules"), p.join("bin")));
+        }
+    }
+
+    let mut seen_nm = HashSet::new();
+    let mut found: Vec<(PathBuf, PathBuf)> = candidates
+        .into_iter()
+        .filter(|(nm, _)| nm.is_dir() && seen_nm.insert(nm.clone()))
+        .collect();
+    if found.is_empty() {
+        if let Some(nm) = command_global_node_modules("npm") {
+            if let Some(bin) = npm_bin_dir_from_node_modules_root(&nm) {
+                found.push((nm, bin));
+            }
+        }
+    }
+    found
+}
+
+/// 实时定位所有存在的 pnpm 全局 `(node_modules, bin)` 目录（无永久缓存，兼容运行期切换环境）。
+fn locate_pnpm_global_dirs_all() -> Vec<(PathBuf, PathBuf)> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = std::env::var_os("PNPM_HOME").map(PathBuf::from) {
+        homes.push(h);
+    }
+    if let Ok(pnpm_bin) = which::which("pnpm") {
+        if let Some(home) = pnpm_home_from_bin_path(&pnpm_bin) {
+            homes.push(home);
+        }
+    }
+    if let Some(_home) = dirs::home_dir() {
+        #[cfg(windows)]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                homes.push(local.join("pnpm"));
+            }
+            if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                homes.push(appdata.join("pnpm"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            homes.push(_home.join("Library").join("pnpm"));
+            homes.push(_home.join(".local").join("share").join("pnpm"));
+            homes.push(_home.join(".pnpm-global"));
+        }
+    }
+    dedupe_paths(&mut homes);
+
+    let mut found = Vec::new();
+    let mut seen_nm = HashSet::new();
+    for pnpm_home in homes {
+        let global = pnpm_home.join("global");
+        let bin = if pnpm_home.join("bin").is_dir() {
+            pnpm_home.join("bin")
+        } else {
+            pnpm_home.clone()
+        };
+        if let Ok(entries) = std::fs::read_dir(&global) {
+            let mut version_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && is_pnpm_global_version_dir(p))
+                .collect();
+            version_dirs.sort_by_key(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            });
+            if let Some(latest) = version_dirs.pop() {
+                let nm = latest.join("node_modules");
+                if nm.is_dir() && seen_nm.insert(nm.clone()) {
+                    found.push((nm, bin.clone()));
+                }
+            }
+        }
+        let direct_nm = global.join("node_modules");
+        if direct_nm.is_dir() && seen_nm.insert(direct_nm.clone()) {
+            found.push((direct_nm, bin));
+        }
+    }
+    if found.is_empty() {
+        if let Some(nm) = command_global_node_modules("pnpm") {
+            if let Some(bin) = pnpm_bin_dir_from_node_modules_root(&nm, &[]) {
+                found.push((nm, bin));
+            }
+        }
+    }
+    found
+}
+
 fn discover_npm_tools() -> Vec<LocalCliTool> {
+    let dirs = locate_npm_global_dirs_all();
+    if !dirs.is_empty() {
+        let mut tools = Vec::new();
+        let mut seen = HashSet::new();
+        for (nm, bin) in dirs {
+            for tool in discover_node_tools_from_dir(&nm, &bin, PackageManager::Npm) {
+                if seen.insert(tool.detected_path.clone()) {
+                    tools.push(tool);
+                }
+            }
+        }
+        if !tools.is_empty() {
+            tools.sort_by(|a, b| a.id.cmp(&b.id));
+            return tools;
+        }
+    }
     let Some(node_modules_root) = command_global_node_modules("npm") else {
         return vec![];
     };
@@ -1122,6 +1310,22 @@ fn discover_npm_tools() -> Vec<LocalCliTool> {
 }
 
 fn discover_pnpm_tools() -> Vec<LocalCliTool> {
+    let dirs = locate_pnpm_global_dirs_all();
+    if !dirs.is_empty() {
+        let mut tools = Vec::new();
+        let mut seen = HashSet::new();
+        for (nm, bin) in dirs {
+            for tool in discover_node_tools_from_dir(&nm, &bin, PackageManager::Pnpm) {
+                if seen.insert(tool.detected_path.clone()) {
+                    tools.push(tool);
+                }
+            }
+        }
+        if !tools.is_empty() {
+            tools.sort_by(|a, b| a.id.cmp(&b.id));
+            return tools;
+        }
+    }
     let Some(node_modules_root) = command_global_node_modules("pnpm") else {
         return vec![];
     };
@@ -1134,19 +1338,42 @@ fn discover_pnpm_tools() -> Vec<LocalCliTool> {
 
 fn find_pip_site_packages() -> Vec<PathBuf> {
     let mut results: Vec<PathBuf> = Vec::new();
-
-    // Primary: ask pip where it installed itself (works when pip is on PATH).
-    if let Some(stdout) = run_command_stdout("pip", &["show", "pip"]) {
-        let show = parse_pip_show_output(&stdout);
-        if let Some(location) = show.location {
-            if location.is_dir() && !results.contains(&location) {
-                results.push(location);
+    // 优先从活动 python/python3 二进制推导对应环境的 site-packages（兼容 pyenv/conda/venv/自定义路径）
+    for py in if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    } {
+        if let Ok(py_bin) = which::which(py) {
+            let resolved = std::fs::canonicalize(&py_bin).unwrap_or(py_bin);
+            if let Some(parent) = resolved.parent() {
+                // Windows: <root>\python.exe -> <root>\Lib\site-packages
+                let win_sp = parent.join("Lib").join("site-packages");
+                if win_sp.is_dir() && !results.contains(&win_sp) {
+                    results.push(win_sp);
+                }
+                // Unix: <root>/bin/python3 -> <root>/lib/python3.*/site-packages
+                if let Some(env_root) = parent.parent() {
+                    collect_python_site_packages_under(
+                        &env_root.join("lib"),
+                        &["site-packages"],
+                        &mut results,
+                    );
+                }
             }
         }
     }
-
-    // Fallback: scan known filesystem paths, handles GUI apps that don't inherit user PATH.
     fallback_pip_site_packages(&mut results);
+    if results.is_empty() {
+        if let Some(stdout) = run_command_stdout("pip", &["show", "pip"]) {
+            let show = parse_pip_show_output(&stdout);
+            if let Some(location) = show.location {
+                if location.is_dir() && !results.contains(&location) {
+                    results.push(location);
+                }
+            }
+        }
+    }
     results
 }
 
@@ -1272,11 +1499,9 @@ fn pip_tools_from_dist_info(site_packages: &Path, script_roots: &[PathBuf]) -> V
             continue;
         }
 
-        let metadata_path = dist_info_path.join("METADATA");
-        let version = read_metadata_field(&metadata_path, "Version");
-        let package_name = read_metadata_field(&metadata_path, "Name")
-            .or_else(|| pip_dist_name_from_dir(&dist_info_path));
-        let summary = read_metadata_field(&metadata_path, "Summary");
+        let (version, meta_name, summary) =
+            read_pip_metadata_triplet(&dist_info_path.join("METADATA"));
+        let package_name = meta_name.or_else(|| pip_dist_name_from_dir(&dist_info_path));
 
         for script_name in script_names {
             let Some(path) = find_script_in_roots(script_roots, &script_name) else {
@@ -1339,7 +1564,177 @@ fn is_pip_tool_visible(tool: &LocalCliTool, leaf_names: &HashSet<String>) -> boo
     tool.id == pkg_name.to_lowercase()
 }
 
+/// 单遍读取 pip METADATA 的 Version / Name / Summary，避免同一文件打开 3 次
+fn read_pip_metadata_triplet(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (None, None, None);
+    };
+    let (mut version, mut name, mut summary) = (None, None, None);
+    for line in content.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if version.is_none() {
+            if let Some(v) = line.strip_prefix("Version:") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    version = Some(v.to_string());
+                }
+                continue;
+            }
+        }
+        if name.is_none() {
+            if let Some(n) = line.strip_prefix("Name:") {
+                let n = n.trim();
+                if !n.is_empty() {
+                    name = Some(n.to_string());
+                }
+                continue;
+            }
+        }
+        if summary.is_none() {
+            if let Some(s) = line.strip_prefix("Summary:") {
+                let s = s.trim();
+                if !s.is_empty() && s != "UNKNOWN" {
+                    summary = Some(s.to_string());
+                }
+            }
+        }
+        if version.is_some() && name.is_some() && summary.is_some() {
+            break;
+        }
+    }
+    (version, name, summary)
+}
+
+fn read_brew_formula_desc_from_rb(version_dir: &Path, formula: &str) -> Option<String> {
+    let rb = version_dir.join(".brew").join(format!("{formula}.rb"));
+    let content = std::fs::read_to_string(rb).ok()?;
+    for line in content.lines().take(25) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("desc ") {
+            let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 直接读取 Homebrew Cellar 元数据：同时扫描 `<prefix>/bin` 与 `<prefix>/sbin` 的软链接，
+/// 直接从软链接目标提取当前活动 `<formula>/<version>` 目录（避免字典序选错版本），零子进程。
+fn discover_brew_tools_from_cellar(prefix: &Path) -> Option<Vec<LocalCliTool>> {
+    let cellar = prefix.join("Cellar");
+    if !cellar.is_dir() {
+        return None;
+    }
+
+    // (formula, version) -> Vec<link_path>
+    let mut active_formula_bins: HashMap<(String, String), Vec<PathBuf>> = HashMap::new();
+    for subdir in ["bin", "sbin"] {
+        let bin_dir = prefix.join(subdir);
+        let Ok(entries) = std::fs::read_dir(&bin_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let link_path = entry.path();
+            let Ok(target) = std::fs::read_link(&link_path) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy().replace('\\', "/");
+            if let Some(pos) = target_str.find("Cellar/") {
+                let mut segs = target_str[pos + "Cellar/".len()..].split('/');
+                let Some(formula) = segs.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(version) = segs.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                active_formula_bins
+                    .entry((formula.to_string(), version.to_string()))
+                    .or_default()
+                    .push(link_path);
+            }
+        }
+    }
+
+    let mut tools = Vec::new();
+    for ((formula, version), bins) in active_formula_bins {
+        let version_dir = cellar.join(&formula).join(&version);
+        let receipt_path = version_dir.join("INSTALL_RECEIPT.json");
+        let Ok(receipt_raw) = std::fs::read_to_string(&receipt_path) else {
+            continue;
+        };
+        let Ok(receipt_json) = serde_json::from_str::<serde_json::Value>(&receipt_raw) else {
+            continue;
+        };
+        if receipt_json["installed_on_request"].as_bool() != Some(true) {
+            continue;
+        }
+
+        let desc = read_brew_formula_desc_from_rb(&version_dir, &formula);
+        let tap = receipt_json["source"]["tap"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let qualified_formula = match tap {
+            Some(t) if !t.eq_ignore_ascii_case("homebrew/core") => format!("{t}/{formula}"),
+            _ => formula.clone(),
+        };
+
+        let mut formula_tools = Vec::new();
+        for bin_path in &bins {
+            let mut tool = LocalCliTool::new(
+                &tool_id_from_path(bin_path),
+                &bin_path.to_string_lossy(),
+                PackageManager::Brew,
+            );
+            tool.current_version = Some(version.clone());
+            tool.package_name = Some(qualified_formula.clone());
+            tool.description = desc.clone();
+            formula_tools.push(tool);
+        }
+        match formula_tools.len() {
+            0 => {}
+            1 => tools.push(formula_tools.remove(0)),
+            _ => tools.push(merge_package_tools(formula_tools, &PackageManager::Brew)),
+        }
+    }
+
+    tools.sort_by(|a, b| a.id.cmp(&b.id));
+    Some(tools)
+}
+
 fn discover_brew_tools() -> Vec<LocalCliTool> {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("HOMEBREW_PREFIX").map(PathBuf::from) {
+        prefixes.push(p);
+    }
+    prefixes.push(PathBuf::from("/opt/homebrew"));
+    prefixes.push(PathBuf::from("/usr/local"));
+    prefixes.push(PathBuf::from("/home/linuxbrew/.linuxbrew"));
+    dedupe_paths(&mut prefixes);
+
+    // 遍历所有存在的 Homebrew prefix（兼容 Intel + Apple Silicon 双前缀共存）并去重
+    let mut combined = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut any_cellar = false;
+    for prefix in prefixes {
+        if let Some(tools) = discover_brew_tools_from_cellar(&prefix) {
+            any_cellar = true;
+            for tool in tools {
+                if seen_paths.insert(tool.detected_path.clone()) {
+                    combined.push(tool);
+                }
+            }
+        }
+    }
+    if any_cellar {
+        combined.sort_by(|a, b| a.id.cmp(&b.id));
+        return combined;
+    }
+
     let Some(brew) = find_brew_command() else {
         return vec![];
     };
@@ -1352,31 +1747,280 @@ fn discover_brew_tools() -> Vec<LocalCliTool> {
     brew_tools_from_formulae_with(&installed_on_request, |args| brew_stdout(&brew, args))
 }
 
-fn discover_scoop_choco_tools() -> Vec<LocalCliTool> {
-    let tools: Vec<LocalCliTool> = supported_path_executables()
-        .into_iter()
-        .filter_map(|path| {
-            let manager = detect_manager_from_path(&path);
-            matches!(manager, PackageManager::Scoop | PackageManager::Choco)
-                .then(|| tool_from_path(&path, manager))
-        })
-        .collect();
+fn collect_scoop_bin_value(val: &serde_json::Value, bins: &mut Vec<(String, Option<String>)>) {
+    match val {
+        serde_json::Value::String(s) => bins.push((s.clone(), None)),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    serde_json::Value::String(s) => bins.push((s.clone(), None)),
+                    serde_json::Value::Array(tuple) => {
+                        if let Some(rel) = tuple.first().and_then(|v| v.as_str()) {
+                            let alias = tuple.get(1).and_then(|v| v.as_str()).map(str::to_string);
+                            bins.push((rel.to_string(), alias));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
-    let mut grouped: HashMap<(PackageManager, String), Vec<LocalCliTool>> = HashMap::new();
-    for tool in tools {
-        let pkg = tool.package_name.clone().unwrap_or_else(|| tool.id.clone());
-        grouped
-            .entry((tool.manager.clone(), pkg.to_lowercase()))
-            .or_default()
-            .push(tool);
+fn extract_scoop_manifest_bins(manifest: &serde_json::Value) -> Vec<(String, Option<String>)> {
+    let mut bins = Vec::new();
+    collect_scoop_bin_value(&manifest["bin"], &mut bins);
+    if let Some(arch_map) = manifest["architecture"].as_object() {
+        let preferred: &[&str] = if cfg!(target_arch = "aarch64") {
+            &["arm64", "64bit", "32bit"]
+        } else if cfg!(target_pointer_width = "64") {
+            &["64bit", "arm64", "32bit"]
+        } else {
+            &["32bit", "64bit", "arm64"]
+        };
+        for arch in preferred {
+            if let Some(section) = arch_map.get(*arch) {
+                collect_scoop_bin_value(&section["bin"], &mut bins);
+            }
+        }
+    }
+    bins
+}
+
+/// 正向 O(K) 扫描 Scoop apps/*/current/manifest.json（优先解析 `bin` 字段并联动 shims/）。
+fn discover_scoop_tools_direct() -> Option<Vec<LocalCliTool>> {
+    let apps_dir = scoop_apps_dir()?;
+    let shims_dir = apps_dir.parent()?.join("shims");
+    let entries = std::fs::read_dir(&apps_dir).ok()?;
+    let mut result = Vec::new();
+
+    for entry in entries.flatten() {
+        let app_name = entry.file_name().to_string_lossy().to_string();
+        if app_name.eq_ignore_ascii_case("scoop") {
+            continue;
+        }
+        let current = entry.path().join("current");
+        if !current.is_dir() {
+            continue;
+        }
+        let manifest_json = ["manifest.json", "install.json"].iter().find_map(|f| {
+            std::fs::read_to_string(current.join(f))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        });
+        let version = manifest_json
+            .as_ref()
+            .and_then(|j| j["version"].as_str())
+            .map(str::to_string);
+        let description = manifest_json
+            .as_ref()
+            .and_then(|j| j["description"].as_str())
+            .map(str::to_string);
+
+        let mut candidate_bins: Vec<PathBuf> = Vec::new();
+        if let Some(ref manifest) = manifest_json {
+            for (rel, alias) in extract_scoop_manifest_bins(manifest) {
+                let rel_path = current.join(rel.replace('\\', "/"));
+                let shim_stem = alias
+                    .as_deref()
+                    .or_else(|| rel_path.file_stem().and_then(|s| s.to_str()));
+                if let Some(stem) = shim_stem {
+                    let shim = [
+                        shims_dir.join(format!("{stem}.exe")),
+                        shims_dir.join(format!("{stem}.cmd")),
+                        shims_dir.join(stem),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file());
+                    if let Some(s) = shim {
+                        candidate_bins.push(s);
+                        continue;
+                    }
+                }
+                if is_executable(&rel_path) {
+                    candidate_bins.push(rel_path);
+                }
+            }
+        }
+        if candidate_bins.is_empty() {
+            for subdir in ["bin", ""] {
+                let dir = if subdir.is_empty() {
+                    current.clone()
+                } else {
+                    current.join(subdir)
+                };
+                let Ok(bin_entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for bin_entry in bin_entries.flatten() {
+                    let p = bin_entry.path();
+                    if !is_executable(&p) {
+                        continue;
+                    }
+                    let detected = p
+                        .file_name()
+                        .map(|n| shims_dir.join(n))
+                        .filter(|shim| shim.is_file())
+                        .unwrap_or(p);
+                    candidate_bins.push(detected);
+                }
+            }
+        }
+        dedupe_paths(&mut candidate_bins);
+
+        let mut group = Vec::new();
+        for detected in candidate_bins {
+            let mut tool = LocalCliTool::new(
+                &tool_id_from_path(&detected),
+                &detected.to_string_lossy(),
+                PackageManager::Scoop,
+            );
+            tool.current_version = version.clone();
+            tool.package_name = Some(app_name.clone());
+            tool.description = description.clone();
+            group.push(tool);
+        }
+        match group.len() {
+            0 => {}
+            1 => result.push(group.remove(0)),
+            _ => result.push(merge_package_tools(group, &PackageManager::Scoop)),
+        }
+    }
+    Some(result)
+}
+
+/// 正向 O(K) 扫描 Chocolatey lib/*/*.nuspec，递归扫描 tools/（深度上限 3）。
+fn discover_choco_tools_direct() -> Option<Vec<LocalCliTool>> {
+    let lib_dir = choco_lib_dir()?;
+    let choco_bin = lib_dir.parent()?.join("bin");
+    let entries = std::fs::read_dir(&lib_dir).ok()?;
+    let mut result = Vec::new();
+
+    for entry in entries.flatten() {
+        let pkg_dir = entry.path();
+        if !pkg_dir.is_dir() {
+            continue;
+        }
+        let pkg_name = entry.file_name().to_string_lossy().to_string();
+        let nuspec_path = pkg_dir.join(format!("{pkg_name}.nuspec"));
+        let nuspec_xml = std::fs::read_to_string(&nuspec_path).ok();
+        let version = nuspec_xml
+            .as_deref()
+            .and_then(|x| extract_xml_tag_text(x, "version"));
+        let description = nuspec_xml.as_deref().and_then(|x| {
+            extract_xml_tag_text(x, "summary").or_else(|| extract_xml_tag_text(x, "description"))
+        });
+
+        let tools_dir = pkg_dir.join("tools");
+        if !tools_dir.is_dir() {
+            continue;
+        }
+        let mut group = Vec::new();
+        let mut seen = HashSet::new();
+        for tool_entry in walkdir::WalkDir::new(&tools_dir)
+            .max_depth(3)
+            .into_iter()
+            .flatten()
+        {
+            let p = tool_entry.path().to_path_buf();
+            if !is_executable(&p) {
+                continue;
+            }
+            let detected = p
+                .file_name()
+                .map(|n| choco_bin.join(n))
+                .filter(|shim| shim.is_file())
+                .unwrap_or(p);
+            if !seen.insert(detected.clone()) {
+                continue;
+            }
+            let mut tool = LocalCliTool::new(
+                &tool_id_from_path(&detected),
+                &detected.to_string_lossy(),
+                PackageManager::Choco,
+            );
+            tool.current_version = version.clone();
+            tool.package_name = Some(pkg_name.clone());
+            tool.description = description.clone();
+            group.push(tool);
+        }
+        match group.len() {
+            0 => {}
+            1 => result.push(group.remove(0)),
+            _ => result.push(merge_package_tools(group, &PackageManager::Choco)),
+        }
+    }
+    Some(result)
+}
+
+fn discover_scoop_choco_tools() -> Vec<LocalCliTool> {
+    let mut result = Vec::new();
+    let scoop_direct = discover_scoop_tools_direct();
+    let choco_direct = discover_choco_tools_direct();
+
+    let need_scoop_fallback = scoop_direct.is_none();
+    let need_choco_fallback = choco_direct.is_none();
+
+    if let Some(tools) = scoop_direct {
+        result.extend(tools);
+    }
+    let mut seen_choco_paths: HashSet<String> = HashSet::new();
+    if let Some(tools) = choco_direct {
+        for tool in tools {
+            seen_choco_paths.insert(tool.detected_path.to_ascii_lowercase());
+            result.push(tool);
+        }
     }
 
-    let mut result = Vec::new();
-    for ((manager, _pkg_lower), group) in grouped {
-        if group.len() == 1 {
-            result.push(group.into_iter().next().unwrap());
-        } else {
-            result.push(merge_package_tools(group, &manager));
+    // 即使 Choco 直读成功，仍补充扫描 chocolatey/bin/ 下未覆盖的 installer 型 shim，按路径去重合并
+    let supplement_choco_shims = !need_choco_fallback;
+    if supplement_choco_shims {
+        if let Some(choco_bin) = choco_lib_dir().and_then(|d| d.parent().map(|p| p.join("bin"))) {
+            if let Ok(entries) = std::fs::read_dir(&choco_bin) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !is_executable(&p) {
+                        continue;
+                    }
+                    let key = p.to_string_lossy().to_ascii_lowercase();
+                    if seen_choco_paths.insert(key) {
+                        result.push(tool_from_path(&p, PackageManager::Choco));
+                    }
+                }
+            }
+        }
+    }
+
+    if need_scoop_fallback || need_choco_fallback || supplement_choco_shims {
+        let tools: Vec<LocalCliTool> = supported_path_executables()
+            .into_iter()
+            .filter_map(|path| {
+                let manager = detect_manager_from_path(&path);
+                let matched = (need_scoop_fallback && manager == PackageManager::Scoop)
+                    || ((need_choco_fallback || supplement_choco_shims)
+                        && manager == PackageManager::Choco
+                        && !seen_choco_paths
+                            .contains(&path.to_string_lossy().to_ascii_lowercase()));
+                matched.then(|| tool_from_path(&path, manager))
+            })
+            .collect();
+
+        let mut grouped: HashMap<(PackageManager, String), Vec<LocalCliTool>> = HashMap::new();
+        for tool in tools {
+            let pkg = tool.package_name.clone().unwrap_or_else(|| tool.id.clone());
+            grouped
+                .entry((tool.manager.clone(), pkg.to_lowercase()))
+                .or_default()
+                .push(tool);
+        }
+
+        for ((manager, _pkg_lower), group) in grouped {
+            if group.len() == 1 {
+                result.push(group.into_iter().next().unwrap());
+            } else {
+                result.push(merge_package_tools(group, &manager));
+            }
         }
     }
 
@@ -1410,6 +2054,12 @@ fn dedupe_paths(paths: &mut Vec<PathBuf>) {
 }
 
 fn scoop_apps_dir() -> Option<PathBuf> {
+    if let Some(scoop) = std::env::var_os("SCOOP").map(PathBuf::from) {
+        let dir = scoop.join("apps");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
     let home = dirs::home_dir()?;
     let dir = home.join("scoop").join("apps");
     dir.is_dir().then_some(dir)
@@ -1455,6 +2105,12 @@ fn build_scoop_binary_app_map() -> HashMap<String, String> {
 }
 
 fn choco_lib_dir() -> Option<PathBuf> {
+    if let Some(choco) = std::env::var_os("ChocolateyInstall").map(PathBuf::from) {
+        let dir = choco.join("lib");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
     [
         "C:\\ProgramData\\chocolatey\\lib",
         "C:\\ProgramData\\choco\\lib",
@@ -1497,16 +2153,56 @@ fn scoop_app_current_dir_from_path(path: &Path) -> Option<PathBuf> {
     let apps_idx = parts
         .iter()
         .position(|part| part.eq_ignore_ascii_case("apps"))?;
-    if parts.len() <= apps_idx + 2 || !parts[apps_idx + 2].eq_ignore_ascii_case("current") {
+    if parts.len() <= apps_idx + 2 {
         return None;
     }
 
-    let current = parts[..=apps_idx + 2].join("/");
-    Some(PathBuf::from(current))
+    let version_segment = parts[apps_idx + 2];
+    let candidate = PathBuf::from(parts[..=apps_idx + 2].join("/"));
+    if version_segment.eq_ignore_ascii_case("current")
+        || candidate.join("manifest.json").is_file()
+        || candidate.join("install.json").is_file()
+    {
+        return Some(candidate);
+    }
+    None
+}
+
+fn scoop_app_current_dir_from_shim(path: &Path) -> Option<PathBuf> {
+    let shim_file = path.with_extension("shim");
+    if let Ok(content) = std::fs::read_to_string(&shim_file) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim_start_matches('\u{feff}').trim();
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("path") {
+                    let target = value.trim().trim_matches('"').trim_matches('\'');
+                    if let Some(current) = scoop_app_current_dir_from_path(Path::new(target)) {
+                        return Some(current);
+                    }
+                }
+            }
+        }
+    }
+
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let shims_pos = lower.find("/scoop/shims/")?;
+    let apps_root = PathBuf::from(&normalized[..shims_pos])
+        .join("scoop")
+        .join("apps");
+    let stem = path.file_stem()?.to_str()?.to_lowercase();
+    let direct = apps_root.join(&stem).join("current");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let app_name = build_scoop_binary_app_map().remove(&stem)?;
+    let mapped = apps_root.join(app_name).join("current");
+    mapped.is_dir().then_some(mapped)
 }
 
 fn detect_scoop_version(path: &Path) -> Option<String> {
-    let current = scoop_app_current_dir_from_path(path)?;
+    let current =
+        scoop_app_current_dir_from_path(path).or_else(|| scoop_app_current_dir_from_shim(path))?;
     for manifest_name in ["manifest.json", "install.json"] {
         let manifest = current.join(manifest_name);
         if let Some(version) = read_package_json_field(&manifest, "version") {
@@ -3183,13 +3879,16 @@ esac
     #[cfg(windows)]
     #[test]
     fn scanner_subprocesses_are_configured_without_console_windows() {
-        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(file!());
-        let source = fs::read_to_string(source_path).unwrap();
-        let production_source = source.split("#[cfg(test)]").next().unwrap();
+        let scanner_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(file!());
+        let scanner_source = fs::read_to_string(&scanner_path).unwrap();
+        let production_source = scanner_source.split("#[cfg(test)]").next().unwrap();
+        let process_source =
+            fs::read_to_string(scanner_path.parent().unwrap().join("process.rs")).unwrap();
 
-        assert!(production_source.contains("CREATE_NO_WINDOW"));
-        assert!(production_source.contains(".creation_flags(CREATE_NO_WINDOW)"));
-        assert!(production_source.contains("configure_background_command(&mut command)"));
+        assert!(production_source.contains("super::process::run_command_timeout_sync"));
+        assert!(production_source.contains("super::process::run_std_command_timeout"));
+        assert!(process_source.contains("CREATE_NO_WINDOW"));
+        assert!(process_source.contains(".creation_flags(CREATE_NO_WINDOW)"));
     }
 
     #[cfg(windows)]
@@ -3643,5 +4342,47 @@ esac
             &tool("bdc", "bruce-doc-converter"),
             &leaf_names
         ));
+    }
+
+    #[test]
+    fn detect_scoop_version_resolves_shim_file_and_apps_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let scoop_root = temp.path().join("scoop");
+        let shims = scoop_root.join("shims");
+        let app_current = scoop_root.join("apps").join("ripgrep").join("current");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&app_current).unwrap();
+
+        let target_exe = app_current.join("rg.exe");
+        std::fs::write(&target_exe, b"").unwrap();
+        std::fs::write(app_current.join("manifest.json"), r#"{"version":"14.1.1"}"#).unwrap();
+
+        let shim_exe = shims.join("rg.exe");
+        std::fs::write(&shim_exe, b"").unwrap();
+        std::fs::write(
+            shims.join("rg.shim"),
+            format!("path = {}\n", target_exe.display()),
+        )
+        .unwrap();
+
+        assert_eq!(detect_scoop_version(&shim_exe).as_deref(), Some("14.1.1"));
+    }
+
+    #[test]
+    fn extract_scoop_manifest_bins_includes_architecture_bins() {
+        let manifest: serde_json::Value = serde_json::from_str(
+            r#"{
+                "architecture": {
+                    "64bit": { "bin": [["tools/mytool.exe", "mt"]] },
+                    "arm64": { "bin": "arm/mytool.exe" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let bins = extract_scoop_manifest_bins(&manifest);
+        assert!(bins
+            .iter()
+            .any(|(rel, alias)| rel == "tools/mytool.exe" && alias.as_deref() == Some("mt")));
+        assert!(bins.iter().any(|(rel, _)| rel == "arm/mytool.exe"));
     }
 }

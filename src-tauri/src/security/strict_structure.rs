@@ -353,7 +353,7 @@ pub fn validate(ctx: &SkillContext) -> Vec<Finding> {
 /// - 无连续连字符
 fn is_valid_name(name: &str) -> bool {
     let len = name.len();
-    if len < NAME_MIN_LEN || len > NAME_MAX_LEN {
+    if !(NAME_MIN_LEN..=NAME_MAX_LEN).contains(&len) {
         return false;
     }
 

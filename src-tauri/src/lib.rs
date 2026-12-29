@@ -15,8 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
-use tauri::Manager;
-use tokio::sync::Mutex;
+use tauri::{Emitter, Manager};
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const MENU_SHOW: &str = "show";
@@ -331,14 +330,14 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
 /// CANTOPEN 等属于环境问题：原库很可能完好，重建会造成**真实的数据丢失**。
 fn is_database_corrupted(error: &anyhow::Error) -> bool {
     for cause in error.chain() {
-        if let Some(sqlite_error) = cause.downcast_ref::<rusqlite::Error>() {
-            if let rusqlite::Error::SqliteFailure(ffi_error, _) = sqlite_error {
-                if matches!(
-                    ffi_error.code,
-                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-                ) {
-                    return true;
-                }
+        if let Some(rusqlite::Error::SqliteFailure(ffi_error, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            if matches!(
+                ffi_error.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) {
+                return true;
             }
         }
     }
@@ -459,7 +458,6 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // 应用数据目录：拿不到或建不出来都是不可恢复的，但要给出可读提示
@@ -500,42 +498,70 @@ pub fn run() {
 
             let db = Arc::new(db);
 
-            let migration_manager = services::MigrationManager::new(Arc::clone(&db));
-            match migration_manager.run_startup_migrations() {
-                Ok(summary) => {
-                    if summary.discovered > 0 || summary.created > 0 || summary.updated > 0 {
-                        log::info!(
-                            "Startup skill adoption completed: discovered={}, created={}, updated={}",
-                            summary.discovered,
-                            summary.created,
-                            summary.updated
-                        );
-                    }
-                }
-                Err(error) => {
-                    log::warn!("Startup skill adoption failed: {}", error);
-                }
-            }
-
-            // 初始化 SkillManager
-            let skill_manager = SkillManager::new(Arc::clone(&db));
-            let skill_manager = Arc::new(Mutex::new(skill_manager));
-
-            // 初始化 PluginManager
-            let plugin_manager = PluginManager::new(Arc::clone(&db));
-            let plugin_manager = Arc::new(Mutex::new(plugin_manager));
-
-            // 初始化 GitHub 服务
+            // 全进程共享单个 GitHubService 连接池
             let github = Arc::new(services::GitHubService::new());
+
+            // 初始化 SkillManager / PluginManager（无外层全局锁，写操作由 KeyedMutex 按实体分片串行化）
+            let skill_manager = Arc::new(SkillManager::with_github(
+                Arc::clone(&db),
+                Arc::clone(&github),
+            ));
+            let plugin_manager = Arc::new(PluginManager::with_github(
+                Arc::clone(&db),
+                Arc::clone(&github),
+            ));
+
+            let skills_rwlock = Arc::new(tokio::sync::RwLock::new(()));
+            let plugins_rwlock = Arc::new(tokio::sync::RwLock::new(()));
 
             // 设置应用状态
             app.manage(AppState {
-                db,
+                db: Arc::clone(&db),
                 skill_manager,
                 plugin_manager,
                 github,
-                cli_scan_cache: std::sync::RwLock::new(None),
-                local_cli_operation: tokio::sync::Mutex::new(()),
+                cli_scan_cache: Arc::new(std::sync::RwLock::new(None)),
+                local_cli_operation: Arc::new(tokio::sync::Mutex::new(())),
+                local_cli_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                repo_cache_rwlock: Arc::new(tokio::sync::RwLock::new(())),
+                repo_cache_locks: Arc::new(commands::KeyedMutex::new()),
+                skills_rwlock: Arc::clone(&skills_rwlock),
+                skill_op_locks: commands::KeyedMutex::new(),
+                plugins_rwlock,
+                plugin_op_locks: commands::KeyedMutex::new(),
+            });
+
+            // 启动期本地技能收编迁移异步卸荷至后台，持 skills_rwlock 写锁防止与重置/安装竞态，并在产生变更时通知前端刷新
+            let migration_db = Arc::clone(&db);
+            let migration_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _skills_write = skills_rwlock.write_owned().await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let migration_manager = services::MigrationManager::new(migration_db);
+                    migration_manager.run_startup_migrations()
+                })
+                .await;
+                match res {
+                    Ok(Ok(summary)) => {
+                        if summary.discovered > 0 || summary.created > 0 || summary.updated > 0 {
+                            log::info!(
+                                "Startup skill adoption completed: discovered={}, created={}, updated={}",
+                                summary.discovered,
+                                summary.created,
+                                summary.updated
+                            );
+                        }
+                        if summary.created > 0 || summary.updated > 0 {
+                            let _ = migration_app.emit("skills-migrated", ());
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        log::warn!("Startup skill adoption failed: {}", error);
+                    }
+                    Err(error) => {
+                        log::warn!("Startup skill adoption task failed: {}", error);
+                    }
+                }
             });
 
             // 初始化系统托盘
@@ -554,7 +580,7 @@ pub fn run() {
             };
 
             let app_handle = app.handle();
-            let menu = create_tray_menu(&app_handle)?;
+            let menu = create_tray_menu(app_handle)?;
 
             let tray = TrayIconBuilder::new()
                 .icon(icon)

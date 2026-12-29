@@ -16,7 +16,8 @@ use std::sync::Arc;
 use tauri::State;
 
 /// PluginManager 的准备/CLI 操作混合了异步 I/O、同步安全扫描和同步 PTY。
-/// 将整个 future 固定在 blocking 线程，避免扫描或等待 CLI 时占住 Tokio worker。
+/// 将整个 future 固定在 blocking 线程，避免扫描或等待 CLI 时占住 Tokio worker；
+/// 无需外层全局锁，由调用方按 plugin_id / marketplace_name 持有分片锁。
 async fn with_plugin_manager_async_blocking<T, F>(state: &AppState, work: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -29,12 +30,9 @@ where
     let plugin_manager = Arc::clone(&state.plugin_manager);
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|e| format!("[RUNTIME_UNAVAILABLE] Tokio runtime unavailable: {e}"))?;
-    tokio::task::spawn_blocking(move || {
-        let manager = plugin_manager.blocking_lock();
-        runtime.block_on(work(&manager))
-    })
-    .await
-    .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
+    tokio::task::spawn_blocking(move || runtime.block_on(work(&plugin_manager)))
+        .await
+        .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
 }
 
 /// 获取所有 plugins
@@ -49,8 +47,9 @@ pub async fn get_plugins(
         .await
         .ok();
 
-    // 精选市场同步：持锁时间尽量短，同步完立即释放锁再做下一步
+    // 精选市场同步与 Claude CLI 状态同步属于全表插件写操作，持有 plugins_rwlock 写锁防止覆盖并发单插件状态
     if let Some(config) = featured_config {
+        let _plugins_write = state.plugins_rwlock.write().await;
         let sync_locale = locale.clone();
         if let Err(e) = with_plugin_manager_async_blocking(&state, move |manager| {
             Box::pin(async move {
@@ -66,18 +65,20 @@ pub async fn get_plugins(
         }
     }
 
-    // Claude CLI 状态同步：独立持锁，不与精选市场同步串联
-    if let Err(e) = with_plugin_manager_async_blocking(&state, |manager| {
-        Box::pin(async move {
-            manager
-                .sync_claude_installed_state(None)
-                .await
-                .map_err(|error| error.to_string())
-        })
-    })
-    .await
     {
-        log::warn!("同步 Claude plugins 状态失败: {}", e);
+        let _plugins_write = state.plugins_rwlock.write().await;
+        if let Err(e) = with_plugin_manager_async_blocking(&state, |manager| {
+            Box::pin(async move {
+                manager
+                    .sync_claude_installed_state(None)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        })
+        .await
+        {
+            log::warn!("同步 Claude plugins 状态失败: {}", e);
+        }
     }
 
     state.db.get_plugins().map_err(|e| e.to_string())
@@ -101,15 +102,18 @@ pub async fn sync_featured_marketplace_plugins(
         .await
         .map_err(|e| e.to_string())?;
 
-    with_plugin_manager_async_blocking(&state, move |manager| {
-        Box::pin(async move {
-            manager
-                .sync_featured_marketplaces(&featured_config, &locale, None, false)
-                .await
-                .map_err(|e| e.to_string())
+    {
+        let _plugins_write = state.plugins_rwlock.write().await;
+        with_plugin_manager_async_blocking(&state, move |manager| {
+            Box::pin(async move {
+                manager
+                    .sync_featured_marketplaces(&featured_config, &locale, None, false)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
         })
-    })
-    .await?;
+        .await?;
+    }
 
     state.db.get_plugins().map_err(|e| e.to_string())
 }
@@ -121,6 +125,17 @@ pub async fn prepare_plugin_installation(
     plugin_id: String,
     locale: String,
 ) -> Result<SecurityReport, String> {
+    let lock_key = state
+        .db
+        .get_plugin_by_id(&plugin_id)
+        .map_err(|e| e.to_string())?
+        .map(|p| super::repo_cache_lock_key(&p.repository_url, &plugin_id))
+        .unwrap_or_else(|| plugin_id.to_ascii_lowercase());
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _plugins_read_guard = state.plugins_rwlock.read().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
+
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -140,6 +155,16 @@ pub async fn confirm_plugin_installation(
     claude_command: Option<String>,
     locale: Option<String>,
 ) -> Result<PluginInstallResult, String> {
+    let lock_key = state
+        .db
+        .get_plugin_by_id(&plugin_id)
+        .map_err(|e| e.to_string())?
+        .map(|p| super::repo_cache_lock_key(&p.repository_url, &plugin_id))
+        .unwrap_or_else(|| plugin_id.to_ascii_lowercase());
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _plugins_read_guard = state.plugins_rwlock.read().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
     let locale = locale.unwrap_or_else(|| rust_i18n::locale().to_string());
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
@@ -162,10 +187,16 @@ pub async fn cancel_plugin_installation(
     state: State<'_, AppState>,
     plugin_id: String,
 ) -> Result<(), String> {
-    let manager = state.plugin_manager.lock().await;
-    manager
-        .cancel_plugin_installation(&plugin_id)
-        .map_err(|e| e.to_string())
+    let _plugins_read_guard = state.plugins_rwlock.read().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
+    let manager = Arc::clone(&state.plugin_manager);
+    tokio::task::spawn_blocking(move || {
+        manager
+            .cancel_plugin_installation(&plugin_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 /// 卸载 plugin
@@ -175,6 +206,8 @@ pub async fn uninstall_plugin(
     plugin_id: String,
     claude_command: Option<String>,
 ) -> Result<PluginUninstallResult, String> {
+    let _plugins_write_guard = state.plugins_rwlock.write().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -194,6 +227,11 @@ pub async fn remove_marketplace(
     marketplace_repo: String,
     claude_command: Option<String>,
 ) -> Result<MarketplaceRemoveResult, String> {
+    let _plugins_write_guard = state.plugins_rwlock.write().await;
+    let _mp_guard = state
+        .plugin_op_locks
+        .lock(&format!("mp:{}", marketplace_name.to_ascii_lowercase()))
+        .await;
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -229,6 +267,7 @@ pub async fn check_plugins_updates(
     state: State<'_, AppState>,
     claude_command: Option<String>,
 ) -> Result<Vec<(String, String)>, String> {
+    let _plugins_write = state.plugins_rwlock.write().await;
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -247,6 +286,8 @@ pub async fn update_plugin(
     plugin_id: String,
     claude_command: Option<String>,
 ) -> Result<PluginUpdateResult, String> {
+    let _plugins_write = state.plugins_rwlock.write().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -283,6 +324,11 @@ pub async fn update_marketplace(
     marketplace_name: String,
     claude_command: Option<String>,
 ) -> Result<MarketplaceUpdateResult, String> {
+    let _plugins_read = state.plugins_rwlock.read().await;
+    let _mp_guard = state
+        .plugin_op_locks
+        .lock(&format!("mp:{}", marketplace_name.to_ascii_lowercase()))
+        .await;
     with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -323,6 +369,8 @@ pub async fn scan_all_installed_plugins(
 ) -> Result<Vec<String>, String> {
     let locale = validate_locale(&locale);
 
+    let _plugins_write = state.plugins_rwlock.write().await;
+
     // 先同步 Claude CLI 的安装状态，确保 installPath 最新
     if let Err(e) = with_plugin_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
@@ -342,13 +390,7 @@ pub async fn scan_all_installed_plugins(
     let db = state.db.clone();
     let locale_owned = locale.to_string();
 
-    // 扫描是同步的 CPU + IO 重活，必须离开 async 工作线程，
-    // 否则会阻塞其他 IPC 请求（扫描期间界面整体卡顿）。
-    // `get_plugins()` 是全表读 + 每条记录的 security_report 反序列化，
-    // 同样属于重活，一并放进来（与 skills 扫描路径保持对称）。
-    let manager = Arc::clone(&state.plugin_manager);
     tokio::task::spawn_blocking(move || {
-        let _guard = manager.blocking_lock();
         scan_installed_plugins_blocking(db, locale_owned, parallelism)
     })
     .await
@@ -371,9 +413,7 @@ fn scan_installed_plugins_blocking(
             .par_iter()
             .enumerate()
             .filter_map(|(index, plugin)| {
-                let Some(install_path) = plugin.claude_install_path.clone() else {
-                    return None;
-                };
+                let install_path = plugin.claude_install_path.clone()?;
                 let path = PathBuf::from(&install_path);
                 if !path.exists() || !path.is_dir() {
                     log::warn!("Plugin directory does not exist: {:?}", path);
@@ -448,14 +488,12 @@ pub async fn scan_installed_plugin(
     }
 
     let db = state.db.clone();
+    let _plugins_read = state.plugins_rwlock.read().await;
+    let _plugin_guard = state.plugin_op_locks.lock(&plugin_id).await;
 
-    let manager = Arc::clone(&state.plugin_manager);
-    tokio::task::spawn_blocking(move || {
-        let _guard = manager.blocking_lock();
-        scan_installed_plugin_blocking(db, &plugin_id, &locale)
-    })
-    .await
-    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
+    tokio::task::spawn_blocking(move || scan_installed_plugin_blocking(db, &plugin_id, &locale))
+        .await
+        .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 /// `scan_installed_plugin` 的同步主体，必须在阻塞线程上运行。
@@ -465,10 +503,8 @@ fn scan_installed_plugin_blocking(
     locale: &str,
 ) -> Result<String, String> {
     let mut plugin = db
-        .get_plugins()
+        .get_plugin_by_id(plugin_id)
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|p| p.id == plugin_id)
         .ok_or_else(|| "[PLUGIN_NOT_FOUND] Plugin not found".to_string())?;
 
     if !plugin.installed {

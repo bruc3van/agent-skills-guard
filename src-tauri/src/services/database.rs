@@ -1,9 +1,10 @@
 use crate::models::security::{SecurityIssue, SecurityLevel, SecurityReport};
 use crate::models::{Plugin, Repository, Skill};
 use anyhow::{Context, Result};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// 反序列化 security_issues JSON，兼容旧格式（Vec<String>）和新格式（Vec<SecurityIssue>）
@@ -149,8 +150,13 @@ fn parse_legacy_issue_string(issue_str: &str) -> Option<SecurityIssue> {
 /// 而不是共享同一个 `Connection`。
 pub struct Database {
     conn: Mutex<Connection>,
+    /// 独立只读 WAL 连接池：每个连接独占一把 Mutex，既避免单 Connection 内部 RefCell 竞争，
+    /// 又允许多个只读查询在 WAL 模式下真正并行执行。
+    read_conns: Vec<Mutex<Connection>>,
+    read_cursor: AtomicUsize,
 }
 
+#[derive(Clone)]
 pub struct LocalCliToolRow {
     pub id: String,
     pub detected_path: String,
@@ -163,6 +169,8 @@ pub struct LocalCliToolRow {
     pub update_log: Option<String>,
     pub package_name: Option<String>,
     pub description: Option<String>,
+    pub binary_mtime: Option<i64>,
+    pub binary_size: Option<i64>,
 }
 
 impl Database {
@@ -182,13 +190,15 @@ impl Database {
         })
     }
 
-    /// 只读操作的连接获取入口。
-    ///
-    /// 与 `lock_conn` 完全等价（同一把独占锁）——保留独立命名是为了在调用点
-    /// 表达意图，并避免将来有人误以为存在"共享读"语义而改回 `RwLock`。
-    /// 详见 [`Database`] 的类型文档。
+    /// 只读操作的连接获取入口：轮询使用独立只读 WAL 连接，与写连接和其余读者并发执行。
     fn lock_conn_read(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.lock_conn()
+        if self.read_conns.is_empty() {
+            return self.lock_conn();
+        }
+        let idx = self.read_cursor.fetch_add(1, Ordering::Relaxed) % self.read_conns.len();
+        self.read_conns[idx]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 创建或打开数据库
@@ -198,27 +208,72 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(db_path).context("Failed to open database")?;
+        let conn = Connection::open(&db_path).context("Failed to open database")?;
         // 每次打开连接都需要启用外键约束（SQLite 默认关闭，且设置不持久化）
         conn.execute_batch("PRAGMA foreign_keys=ON;")
             .context("Failed to enable foreign keys")?;
-        // WAL 提升写并发下的读取表现；busy_timeout 避免外部进程占用时立即报
-        // SQLITE_BUSY。两者失败都不致命（例如数据库位于不支持 WAL 的网络盘）。
-        if let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;") {
-            log::warn!("Failed to apply WAL/busy_timeout pragmas: {}", e);
+        // WAL + synchronous=NORMAL 兼顾崩溃安全与高吞吐；temp_store/cache_size 减少磁盘临时页 I/O。
+        let is_wal = match conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get::<_, String>(0))
+        {
+            Ok(mode) => mode.eq_ignore_ascii_case("wal"),
+            Err(e) => {
+                log::warn!("Failed to enable SQLite WAL journal mode: {}", e);
+                false
+            }
+        };
+        if let Err(e) = conn.execute_batch(
+            "PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-16000;
+             PRAGMA busy_timeout=5000;",
+        ) {
+            log::warn!("Failed to apply SQLite performance pragmas: {}", e);
         }
 
-        let db = Self {
+        let mut db = Self {
             conn: Mutex::new(conn),
+            read_conns: Vec::new(),
+            read_cursor: AtomicUsize::new(0),
         };
 
         db.initialize_schema()?;
+
+        // 仅在文件型数据库且确认已启用 WAL 模式时创建 3 条独立只读连接，避免 rollback journal 下 SQLITE_BUSY。
+        if db_path.as_os_str() != ":memory:" && is_wal {
+            let mut readers = Vec::with_capacity(3);
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            for _ in 0..3 {
+                match Connection::open_with_flags(&db_path, flags) {
+                    Ok(reader) => {
+                        let _ = reader.execute_batch(
+                            "PRAGMA query_only=ON;
+                             PRAGMA temp_store=MEMORY;
+                             PRAGMA cache_size=-8000;
+                             PRAGMA busy_timeout=5000;",
+                        );
+                        readers.push(Mutex::new(reader));
+                    }
+                    Err(e) => {
+                        log::debug!("Unable to open read-only SQLite WAL connection: {}", e);
+                        break;
+                    }
+                }
+            }
+            db.read_conns = readers;
+        }
+
         Ok(db)
     }
 
     /// 重置数据库中的所有业务数据（保留表结构与迁移）
     pub fn reset_all_data(&self) -> Result<()> {
         let conn = self.lock_conn();
+        // 短暂持有所有只读连接锁，确保 wal_checkpoint(TRUNCATE) 与 VACUUM 期间无并发读锁冲突
+        let _read_guards: Vec<_> = self
+            .read_conns
+            .iter()
+            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
+            .collect();
 
         // Step 1: Disable FK
         conn.execute_batch("PRAGMA foreign_keys=OFF;")
@@ -227,7 +282,6 @@ impl Database {
         // Step 2: Execute deletes in a transaction
         let result = conn.execute_batch(
             "BEGIN IMMEDIATE;
-             DELETE FROM installations;
              DELETE FROM plugins;
              DELETE FROM skills;
              DELETE FROM repositories;
@@ -257,9 +311,58 @@ impl Database {
         Ok(())
     }
 
-    /// 初始化数据库架构
+    /// 初始化数据库架构（PRAGMA user_version 门控，热启动跳过 DDL 与全表迁移）
     fn initialize_schema(&self) -> Result<()> {
+        const CURRENT_SCHEMA_VERSION: i32 = 2;
         let conn = self.lock_conn();
+
+        let current_version: i32 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap_or(0);
+        if current_version >= CURRENT_SCHEMA_VERSION {
+            let core_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('repositories', 'skills', 'plugins', 'local_cli_tools', 'app_migrations', 'skill_preparations', 'skill_baselines')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if core_tables == 7 {
+                let has_legacy_url: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM repositories
+                            WHERE lower(url) LIKE '%github.com%'
+                              AND (
+                                url NOT GLOB 'https://github.com/*'
+                                OR url != trim(url)
+                                OR url LIKE '%.git'
+                                OR url LIKE '%/'
+                                OR url LIKE '%/tree/%'
+                                OR url LIKE '%/blob/%'
+                              )
+                        )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_legacy_url {
+                    return Ok(());
+                }
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                let res = Self::migrate_normalize_github_urls(&conn);
+                match res {
+                    Ok(()) => {
+                        conn.execute_batch("COMMIT;")?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                        return Err(e);
+                    }
+                }
+            }
+        }
 
         conn.execute_batch("BEGIN IMMEDIATE;")
             .context("Failed to begin schema transaction")?;
@@ -275,7 +378,9 @@ impl Database {
                     enabled INTEGER NOT NULL DEFAULT 1,
                     scan_subdirs INTEGER NOT NULL DEFAULT 1,
                     added_at TEXT NOT NULL,
-                    last_scanned TEXT
+                    last_scanned TEXT,
+                    default_branch TEXT,
+                    etag TEXT
                 )",
                 [],
             )?;
@@ -336,18 +441,6 @@ impl Database {
             )?;
 
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS installations (
-                    skill_id TEXT PRIMARY KEY,
-                    installed_at TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    local_path TEXT NOT NULL,
-                    checksum TEXT NOT NULL,
-                    FOREIGN KEY(skill_id) REFERENCES skills(id)
-                )",
-                [],
-            )?;
-
-            conn.execute(
                 "CREATE TABLE IF NOT EXISTS app_migrations (
                     key TEXT PRIMARY KEY,
                     completed_at TEXT NOT NULL
@@ -375,6 +468,19 @@ impl Database {
             Self::migrate_local_cli_tools_to_path_key(&conn)?;
             Self::migrate_add_staging_path(&conn)?;
             Self::migrate_normalize_github_urls(&conn)?;
+            Self::migrate_v2_perf_columns(&conn)?;
+
+            // 清理废弃表并建立高频查询二级索引
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS installations;
+                 CREATE INDEX IF NOT EXISTS idx_skills_repo_installed ON skills(repository_url, installed);
+                 CREATE INDEX IF NOT EXISTS idx_skills_installed ON skills(installed);
+                 CREATE INDEX IF NOT EXISTS idx_plugins_repo_installed ON plugins(repository_url, installed);
+                 CREATE INDEX IF NOT EXISTS idx_plugins_claude_id ON plugins(claude_id);
+                 CREATE INDEX IF NOT EXISTS idx_plugins_marketplace ON plugins(marketplace_name);
+                 CREATE INDEX IF NOT EXISTS idx_repos_enabled_scanned ON repositories(enabled, last_scanned);",
+            )?;
+            conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
 
             Ok(())
         })();
@@ -464,17 +570,38 @@ impl Database {
     /// 保存 plugin
     pub fn save_plugin(&self, plugin: &Plugin) -> Result<()> {
         let conn = self.lock_conn();
+        Self::save_plugin_on_conn(&conn, plugin)
+    }
 
-        let security_issues_json = plugin
-            .security_issues
-            .as_ref()
-            .map(|issues| serde_json::to_string(issues))
-            .transpose()
-            .context("Failed to serialize plugin security issues")?;
+    pub fn save_plugins_batch(&self, plugins: &[Plugin]) -> Result<()> {
+        if plugins.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        for plugin in plugins {
+            Self::save_plugin_on_conn(&tx, plugin)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_plugin_on_conn(conn: &Connection, plugin: &Plugin) -> Result<()> {
+        // 有完整 security_report 时不重复写入 security_issues JSON，减少双倍序列化与磁盘占用。
+        let security_issues_json = if plugin.security_report.is_some() {
+            None
+        } else {
+            plugin
+                .security_issues
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .context("Failed to serialize plugin security issues")?
+        };
         let security_report_json = plugin
             .security_report
             .as_ref()
-            .map(|report| serde_json::to_string(report))
+            .map(serde_json::to_string)
             .transpose()
             .context("Failed to serialize plugin security report")?;
 
@@ -551,14 +678,23 @@ impl Database {
         Ok(())
     }
 
-    /// 添加仓库
+    /// 添加或更新仓库（按 URL 幂等合并，保留原 id、default_branch 与 etag 缓存列不被覆盖）
     pub fn add_repository(&self, repo: &Repository) -> Result<()> {
         let conn = self.lock_conn();
 
         conn.execute(
-            "INSERT OR REPLACE INTO repositories
+            "INSERT INTO repositories
             (id, url, name, description, enabled, scan_subdirs, added_at, last_scanned, cache_path, cached_at, cached_commit_sha)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(url) DO UPDATE SET
+              name = excluded.name,
+              description = COALESCE(excluded.description, repositories.description),
+              enabled = excluded.enabled,
+              scan_subdirs = excluded.scan_subdirs,
+              last_scanned = COALESCE(excluded.last_scanned, repositories.last_scanned),
+              cache_path = COALESCE(excluded.cache_path, repositories.cache_path),
+              cached_at = COALESCE(excluded.cached_at, repositories.cached_at),
+              cached_commit_sha = COALESCE(excluded.cached_commit_sha, repositories.cached_commit_sha)",
             params![
                 repo.id,
                 repo.url,
@@ -577,40 +713,40 @@ impl Database {
         Ok(())
     }
 
+    const REPOSITORY_SELECT_SQL: &'static str =
+        "SELECT id, url, name, description, enabled, scan_subdirs, added_at, last_scanned, cache_path, cached_at, cached_commit_sha FROM repositories";
+
+    fn row_to_repository(row: &rusqlite::Row<'_>) -> rusqlite::Result<Repository> {
+        Ok(Repository {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            name: row.get(2)?,
+            description: row.get(3)?,
+            enabled: row.get::<_, i32>(4)? != 0,
+            scan_subdirs: row.get::<_, i32>(5)? != 0,
+            added_at: row
+                .get::<_, String>(6)?
+                .parse()
+                .unwrap_or_else(|_| chrono::Utc::now()),
+            last_scanned: row
+                .get::<_, Option<String>>(7)?
+                .and_then(|s| s.parse().ok()),
+            cache_path: row.get(8)?,
+            cached_at: row
+                .get::<_, Option<String>>(9)?
+                .and_then(|s| s.parse().ok()),
+            cached_commit_sha: row.get(10)?,
+        })
+    }
+
     /// 获取所有仓库
     pub fn get_repositories(&self) -> Result<Vec<Repository>> {
         let conn = self.lock_conn_read();
-        let mut stmt = conn.prepare(
-            "SELECT id, url, name, description, enabled, scan_subdirs, added_at, last_scanned, cache_path, cached_at, cached_commit_sha
-             FROM repositories
-             ORDER BY added_at DESC"
-        )?;
-
+        let sql = format!("{} ORDER BY added_at DESC", Self::REPOSITORY_SELECT_SQL);
+        let mut stmt = conn.prepare(&sql)?;
         let repos = stmt
-            .query_map([], |row| {
-                Ok(Repository {
-                    id: row.get(0)?,
-                    url: row.get(1)?,
-                    name: row.get(2)?,
-                    description: row.get(3)?,
-                    enabled: row.get::<_, i32>(4)? != 0,
-                    scan_subdirs: row.get::<_, i32>(5)? != 0,
-                    added_at: row
-                        .get::<_, String>(6)?
-                        .parse()
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    last_scanned: row
-                        .get::<_, Option<String>>(7)?
-                        .and_then(|s| s.parse().ok()),
-                    cache_path: row.get(8)?,
-                    cached_at: row
-                        .get::<_, Option<String>>(9)?
-                        .and_then(|s| s.parse().ok()),
-                    cached_commit_sha: row.get(10)?,
-                })
-            })?
+            .query_map([], Self::row_to_repository)?
             .collect::<Result<Vec<_>, _>>()?;
-
         Ok(repos)
     }
 
@@ -632,8 +768,8 @@ impl Database {
         report: &crate::models::SecurityReport,
     ) -> Result<()> {
         let conn = self.lock_conn();
-        conn.execute("UPDATE skills SET security_score=?1, security_level=?2, security_issues=?3, security_report=?4 WHERE id=?5",
-            params![report.score, report.level.as_str(), serde_json::to_string(&report.issues)?, serde_json::to_string(report)?, id])?;
+        conn.execute("UPDATE skills SET security_score=?1, security_level=?2, security_issues=NULL, security_report=?3 WHERE id=?4",
+            params![report.score, report.level.as_str(), serde_json::to_string(report)?, id])?;
         Ok(())
     }
 
@@ -737,15 +873,14 @@ impl Database {
         full_scan: bool,
     ) -> Result<bool> {
         let changed = self.lock_conn().execute(
-            "UPDATE skills SET security_score=?1, security_level=?2, security_issues=?3,
-             security_report=?4, scanned_at=CASE WHEN ?13 THEN ?5 ELSE scanned_at END
-             WHERE id=?6 AND installed=?12
-             AND local_path IS ?7 AND installed_at IS ?8 AND installed_commit_sha IS ?9
-             AND checksum IS ?10 AND local_paths IS ?11",
+            "UPDATE skills SET security_score=?1, security_level=?2, security_issues=NULL,
+             security_report=?3, scanned_at=CASE WHEN ?12 THEN ?4 ELSE scanned_at END
+             WHERE id=?5 AND installed=?11
+             AND local_path IS ?6 AND installed_at IS ?7 AND installed_commit_sha IS ?8
+             AND checksum IS ?9 AND local_paths IS ?10",
             params![
                 report.score,
                 report.level.as_str(),
-                serde_json::to_string(&report.issues)?,
                 serde_json::to_string(report)?,
                 chrono::Utc::now().to_rfc3339(),
                 snapshot.id,
@@ -771,25 +906,42 @@ impl Database {
         Self::save_skill_on_conn(&conn, skill)
     }
 
+    pub fn save_skills_batch(&self, skills: &[Skill]) -> Result<()> {
+        if skills.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        for skill in skills {
+            Self::save_skill_on_conn(&tx, skill)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 在单个连接上保存单个 skill（INSERT OR REPLACE）。
     /// 被 save_skill 和 save_skills_and_delete_stale 共用，避免序列化 + SQL 逻辑重复。
     fn save_skill_on_conn(conn: &Connection, skill: &Skill) -> Result<()> {
-        let security_issues_json = skill
-            .security_issues
-            .as_ref()
-            .map(|issues| serde_json::to_string(issues))
-            .transpose()
-            .context("Failed to serialize skill security issues")?;
+        let security_issues_json = if skill.security_report.is_some() {
+            None
+        } else {
+            skill
+                .security_issues
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .context("Failed to serialize skill security issues")?
+        };
         let security_report_json = skill
             .security_report
             .as_ref()
-            .map(|report| serde_json::to_string(report))
+            .map(serde_json::to_string)
             .transpose()
             .context("Failed to serialize skill security report")?;
         let local_paths_json = skill
             .local_paths
             .as_ref()
-            .map(|paths| serde_json::to_string(paths))
+            .map(serde_json::to_string)
             .transpose()
             .context("Failed to serialize skill local paths")?;
         let linked_tools_json = serde_json::to_string(&skill.linked_tools)
@@ -893,144 +1045,219 @@ impl Database {
         Ok(())
     }
 
+    fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<Skill> {
+        let security_level: Option<String> = row.get(15)?;
+        let security_report_raw: Option<String> = row.get(16)?;
+        let parsed_report = security_report_raw.and_then(|s| deserialize_security_report(&s));
+        let (security_report, security_issues) = if let Some(report) = parsed_report {
+            let issues = Some(report.issues.clone());
+            (Some(report), issues)
+        } else {
+            let legacy_issues = row
+                .get::<_, Option<String>>(14)?
+                .and_then(|s| deserialize_security_issues(&s));
+            let legacy_report = row
+                .get_ref(0)
+                .ok()
+                .and_then(|v| v.as_str().ok())
+                .and_then(|id| {
+                    build_legacy_security_report(
+                        id,
+                        row.get(13).ok()?,
+                        security_level.as_deref(),
+                        legacy_issues.clone(),
+                    )
+                });
+            (legacy_report, legacy_issues)
+        };
+
+        let local_paths: Option<String> = row.get(11)?;
+        let local_paths = local_paths.and_then(|s| serde_json::from_str(&s).ok());
+
+        let linked_tools: Option<String> = row.get(20)?;
+        let linked_tools = linked_tools
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+
+        Ok(Skill {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            description: row.get(2)?,
+            repository_url: row.get(3)?,
+            repository_owner: row.get(4)?,
+            file_path: row.get(5)?,
+            version: row.get(6)?,
+            author: row.get(7)?,
+            installed: row.get::<_, i32>(8)? != 0,
+            installed_at: row
+                .get::<_, Option<String>>(9)?
+                .and_then(|s| s.parse().ok()),
+            local_path: row.get(10)?,
+            local_paths,
+            checksum: row.get(12)?,
+            security_score: row.get(13)?,
+            security_issues,
+            security_level,
+            security_report,
+            scanned_at: row
+                .get::<_, Option<String>>(17)?
+                .and_then(|s| s.parse().ok()),
+            installed_commit_sha: row.get(18)?,
+            source_path: row.get(19)?,
+            linked_tools,
+            is_local_only: row.get::<_, Option<i32>>(21)?.unwrap_or(0) != 0,
+            staging_path: row.get(22)?,
+        })
+    }
+
+    fn row_to_plugin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Plugin> {
+        let security_level: Option<String> = row.get(22)?;
+        let security_report_raw: Option<String> = row.get(23)?;
+        let parsed_report = security_report_raw.and_then(|s| deserialize_security_report(&s));
+        let (security_report, security_issues) = if let Some(report) = parsed_report {
+            let issues = Some(report.issues.clone());
+            (Some(report), issues)
+        } else {
+            let legacy_issues = row
+                .get::<_, Option<String>>(21)?
+                .and_then(|s| deserialize_security_issues(&s));
+            let legacy_report = row
+                .get_ref(0)
+                .ok()
+                .and_then(|v| v.as_str().ok())
+                .and_then(|id| {
+                    build_legacy_security_report(
+                        id,
+                        row.get(20).ok()?,
+                        security_level.as_deref(),
+                        legacy_issues.clone(),
+                    )
+                });
+            (legacy_report, legacy_issues)
+        };
+
+        Ok(Plugin {
+            id: row.get(0)?,
+            claude_id: row.get(1)?,
+            name: row.get(2)?,
+            description: row.get(3)?,
+            version: row.get(4)?,
+            installed_version: row.get(5)?,
+            author: row.get(6)?,
+            repository_url: row.get(7)?,
+            repository_owner: row.get(8)?,
+            marketplace_name: row.get(9)?,
+            source: row.get(10)?,
+            discovery_source: row.get(11)?,
+            marketplace_add_command: row.get(12)?,
+            plugin_install_command: row.get(13)?,
+            installed: row.get::<_, i32>(14)? != 0,
+            installed_at: row
+                .get::<_, Option<String>>(15)?
+                .and_then(|s| s.parse().ok()),
+            claude_scope: row.get(16)?,
+            claude_enabled: row.get::<_, Option<i32>>(17)?.map(|v| v != 0),
+            claude_install_path: row.get(18)?,
+            claude_last_updated: row
+                .get::<_, Option<String>>(19)?
+                .and_then(|s| s.parse().ok()),
+            security_score: row.get(20)?,
+            security_issues,
+            security_level,
+            security_report,
+            scanned_at: row
+                .get::<_, Option<String>>(24)?
+                .and_then(|s| s.parse().ok()),
+            staging_path: row.get(25)?,
+            install_log: row.get(26)?,
+            install_status: row.get(27)?,
+        })
+    }
+
+    const SKILL_SELECT_SQL: &'static str =
+        "SELECT id, name, description, repository_url, repository_owner, file_path, version, author,
+                installed, installed_at, local_path, local_paths, checksum, security_score, security_issues,
+                security_level, security_report, scanned_at, installed_commit_sha,
+                source_path, linked_tools, is_local_only, staging_path
+         FROM skills";
+
+    const PLUGIN_SELECT_SQL: &'static str =
+        "SELECT id, claude_id, name, description, version, installed_version, author, repository_url, repository_owner,
+                marketplace_name, source, discovery_source, marketplace_add_command, plugin_install_command,
+                installed, installed_at, claude_scope, claude_enabled, claude_install_path, claude_last_updated,
+                security_score, security_issues, security_level, security_report, scanned_at, staging_path, install_log, install_status
+         FROM plugins";
+
     /// 获取所有 skills
     pub fn get_skills(&self) -> Result<Vec<Skill>> {
         let conn = self.lock_conn_read();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, description, repository_url, repository_owner, file_path, version, author,
-                    installed, installed_at, local_path, local_paths, checksum, security_score, security_issues, security_level, security_report, scanned_at, installed_commit_sha,
-                    source_path, linked_tools, is_local_only, staging_path
-             FROM skills"
-        )?;
-
+        let mut stmt = conn.prepare(Self::SKILL_SELECT_SQL)?;
         let skills = stmt
-            .query_map([], |row| {
-                let security_issues: Option<String> = row.get(14)?;
-                let security_issues = security_issues.and_then(|s| deserialize_security_issues(&s));
-                let security_level: Option<String> = row.get(15)?;
-                let security_report: Option<String> = row.get(16)?;
-                let security_report = security_report
-                    .and_then(|s| deserialize_security_report(&s))
-                    .or_else(|| {
-                        build_legacy_security_report(
-                            row.get_ref(0).ok()?.as_str().ok()?,
-                            row.get(13).ok()?,
-                            security_level.as_deref(),
-                            security_issues.clone(),
-                        )
-                    });
-
-                let local_paths: Option<String> = row.get(11)?;
-                let local_paths = local_paths.and_then(|s| serde_json::from_str(&s).ok());
-
-                let linked_tools: Option<String> = row.get(20)?;
-                let linked_tools = linked_tools
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                    .unwrap_or_default();
-
-                Ok(Skill {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    description: row.get(2)?,
-                    repository_url: row.get(3)?,
-                    repository_owner: row.get(4)?,
-                    file_path: row.get(5)?,
-                    version: row.get(6)?,
-                    author: row.get(7)?,
-                    installed: row.get::<_, i32>(8)? != 0,
-                    installed_at: row
-                        .get::<_, Option<String>>(9)?
-                        .and_then(|s| s.parse().ok()),
-                    local_path: row.get(10)?,
-                    local_paths,
-                    checksum: row.get(12)?,
-                    security_score: row.get(13)?,
-                    security_issues,
-                    security_level,
-                    security_report,
-                    scanned_at: row
-                        .get::<_, Option<String>>(17)?
-                        .and_then(|s| s.parse().ok()),
-                    installed_commit_sha: row.get(18)?,
-                    source_path: row.get(19)?,
-                    linked_tools,
-                    is_local_only: row.get::<_, Option<i32>>(21)?.unwrap_or(0) != 0,
-                    staging_path: row.get(22)?,
-                })
-            })?
+            .query_map([], Self::row_to_skill)?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(skills)
+    }
 
+    /// 按主键点查单个 skill
+    pub fn get_skill_by_id(&self, skill_id: &str) -> Result<Option<Skill>> {
+        let conn = self.lock_conn_read();
+        let sql = format!("{} WHERE id = ?1", Self::SKILL_SELECT_SQL);
+        let skill = conn
+            .query_row(&sql, params![skill_id], Self::row_to_skill)
+            .optional()?;
+        Ok(skill)
+    }
+
+    /// 仅查询已安装的 skills（利用 idx_skills_installed）
+    pub fn get_installed_skills_only(&self) -> Result<Vec<Skill>> {
+        let conn = self.lock_conn_read();
+        let sql = format!("{} WHERE installed = 1", Self::SKILL_SELECT_SQL);
+        let mut stmt = conn.prepare(&sql)?;
+        let skills = stmt
+            .query_map([], Self::row_to_skill)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(skills)
+    }
+
+    /// 按仓库 URL 查询 skills（利用 idx_skills_repo_installed）
+    pub fn get_skills_by_repository_url(&self, repository_url: &str) -> Result<Vec<Skill>> {
+        let conn = self.lock_conn_read();
+        let sql = format!("{} WHERE repository_url = ?1", Self::SKILL_SELECT_SQL);
+        let mut stmt = conn.prepare(&sql)?;
+        let skills = stmt
+            .query_map(params![repository_url], Self::row_to_skill)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(skills)
     }
 
     /// 获取所有 plugins
     pub fn get_plugins(&self) -> Result<Vec<Plugin>> {
         let conn = self.lock_conn_read();
-        let mut stmt = conn.prepare(
-            "SELECT id, claude_id, name, description, version, installed_version, author, repository_url, repository_owner,
-                    marketplace_name, source, discovery_source, marketplace_add_command, plugin_install_command,
-                    installed, installed_at, claude_scope, claude_enabled, claude_install_path, claude_last_updated,
-                    security_score, security_issues, security_level, security_report, scanned_at, staging_path, install_log, install_status
-             FROM plugins"
-        )?;
-
+        let mut stmt = conn.prepare(Self::PLUGIN_SELECT_SQL)?;
         let plugins = stmt
-            .query_map([], |row| {
-                let security_issues: Option<String> = row.get(21)?;
-                let security_issues = security_issues.and_then(|s| deserialize_security_issues(&s));
-                let security_level: Option<String> = row.get(22)?;
-                let security_report: Option<String> = row.get(23)?;
-                let security_report = security_report
-                    .and_then(|s| deserialize_security_report(&s))
-                    .or_else(|| {
-                        build_legacy_security_report(
-                            row.get_ref(0).ok()?.as_str().ok()?,
-                            row.get(20).ok()?,
-                            security_level.as_deref(),
-                            security_issues.clone(),
-                        )
-                    });
-
-                Ok(Plugin {
-                    id: row.get(0)?,
-                    claude_id: row.get(1)?,
-                    name: row.get(2)?,
-                    description: row.get(3)?,
-                    version: row.get(4)?,
-                    installed_version: row.get(5)?,
-                    author: row.get(6)?,
-                    repository_url: row.get(7)?,
-                    repository_owner: row.get(8)?,
-                    marketplace_name: row.get(9)?,
-                    source: row.get(10)?,
-                    discovery_source: row.get(11)?,
-                    marketplace_add_command: row.get(12)?,
-                    plugin_install_command: row.get(13)?,
-                    installed: row.get::<_, i32>(14)? != 0,
-                    installed_at: row
-                        .get::<_, Option<String>>(15)?
-                        .and_then(|s| s.parse().ok()),
-                    claude_scope: row.get(16)?,
-                    claude_enabled: row.get::<_, Option<i32>>(17)?.map(|v| v != 0),
-                    claude_install_path: row.get(18)?,
-                    claude_last_updated: row
-                        .get::<_, Option<String>>(19)?
-                        .and_then(|s| s.parse().ok()),
-                    security_score: row.get(20)?,
-                    security_issues,
-                    security_level,
-                    security_report,
-                    scanned_at: row
-                        .get::<_, Option<String>>(24)?
-                        .and_then(|s| s.parse().ok()),
-                    staging_path: row.get(25)?,
-                    install_log: row.get(26)?,
-                    install_status: row.get(27)?,
-                })
-            })?
+            .query_map([], Self::row_to_plugin)?
             .collect::<Result<Vec<_>, _>>()?;
-
         Ok(plugins)
+    }
+
+    /// 按主键点查单个 plugin
+    pub fn get_plugin_by_id(&self, plugin_id: &str) -> Result<Option<Plugin>> {
+        let conn = self.lock_conn_read();
+        let sql = format!("{} WHERE id = ?1", Self::PLUGIN_SELECT_SQL);
+        let plugin = conn
+            .query_row(&sql, params![plugin_id], Self::row_to_plugin)
+            .optional()?;
+        Ok(plugin)
+    }
+
+    /// 按仓库 URL 点查单个 repository
+    pub fn get_repository_by_url(&self, url: &str) -> Result<Option<Repository>> {
+        let conn = self.lock_conn_read();
+        let sql = format!("{} WHERE url = ?1", Self::REPOSITORY_SELECT_SQL);
+        let repo = conn
+            .query_row(&sql, params![url], Self::row_to_repository)
+            .optional()?;
+        Ok(repo)
     }
 
     /// 删除仓库
@@ -1070,32 +1297,7 @@ impl Database {
     pub fn delete_skill(&self, skill_id: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute("DELETE FROM skills WHERE id = ?1", params![skill_id])?;
-        conn.execute(
-            "DELETE FROM installations WHERE skill_id = ?1",
-            params![skill_id],
-        )?;
         Ok(())
-    }
-
-    /// 按 ID 批量删除 skill 记录
-    pub fn delete_skills_by_ids(&self, skill_ids: &[String]) -> Result<usize> {
-        if skill_ids.is_empty() {
-            return Ok(0);
-        }
-
-        let conn = self.lock_conn();
-        let placeholders = (0..skill_ids.len())
-            .map(|index| format!("?{}", index + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("DELETE FROM skills WHERE id IN ({})", placeholders);
-
-        let deleted_count = conn.execute(
-            &sql,
-            params_from_iter(skill_ids.iter().map(|skill_id| skill_id.as_str())),
-        )?;
-
-        Ok(deleted_count)
     }
 
     /// 删除 plugin 记录
@@ -1200,13 +1402,14 @@ impl Database {
         Ok(())
     }
 
-    /// 清除仓库缓存信息（但不删除文件）
+    /// 清除仓库缓存信息（但不删除文件），同步清空 default_branch 与 etag
     pub fn clear_repository_cache_metadata(&self, repo_id: &str) -> Result<()> {
         let conn = self.lock_conn();
 
         conn.execute(
             "UPDATE repositories
-             SET cache_path = NULL, cached_at = NULL, cached_commit_sha = NULL
+             SET cache_path = NULL, cached_at = NULL, cached_commit_sha = NULL,
+                 default_branch = NULL, etag = NULL
              WHERE id = ?1",
             params![repo_id],
         )?;
@@ -1375,6 +1578,88 @@ impl Database {
         Ok(())
     }
 
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            if name?.eq_ignore_ascii_case(column) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 数据库迁移 v2：为 repositories 添加 default_branch/etag 缓存列，
+    /// 为 local_cli_tools 添加 binary_mtime/binary_size 以跳过未变更 native CLI 的 --version 子进程
+    fn migrate_v2_perf_columns(conn: &Connection) -> Result<()> {
+        for (table, column, sql_type) in [
+            ("repositories", "default_branch", "TEXT"),
+            ("repositories", "etag", "TEXT"),
+            ("local_cli_tools", "binary_mtime", "INTEGER"),
+            ("local_cli_tools", "binary_size", "INTEGER"),
+        ] {
+            if !Self::table_has_column(conn, table, column)? {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_skill_installed_commit_sha(
+        &self,
+        skill_id: &str,
+        new_sha: &str,
+    ) -> Result<usize> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE skills SET installed_commit_sha = ?1 WHERE id = ?2",
+            params![new_sha, skill_id],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn get_repository_http_meta(
+        &self,
+        repo_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let conn = self.lock_conn_read();
+        let row = conn
+            .query_row(
+                "SELECT default_branch, etag FROM repositories WHERE id = ?1",
+                params![repo_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or((None, None)))
+    }
+
+    pub fn update_repository_http_meta(
+        &self,
+        repo_id: &str,
+        default_branch: Option<&str>,
+        etag: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE repositories
+             SET default_branch = COALESCE(?1, default_branch),
+                 etag = ?2
+             WHERE id = ?3",
+            params![default_branch, etag, repo_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_local_cli_tool(
         &self,
         id: &str,
@@ -1438,6 +1723,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_local_cli_tool_binary_stat(
+        &self,
+        path: &str,
+        binary_mtime: Option<i64>,
+        binary_size: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE local_cli_tools SET binary_mtime = ?1, binary_size = ?2 WHERE detected_path = ?3",
+            params![binary_mtime, binary_size, path],
+        )?;
+        Ok(())
+    }
+
     pub fn set_local_cli_tool_description(&self, path: &str, description: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
@@ -1456,30 +1755,86 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_local_cli_tools_batch(&self, rows: &[LocalCliToolRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        for row in rows {
+            tx.execute(
+                "INSERT INTO local_cli_tools
+                     (detected_path, id, manager, current_version, latest_version, update_available, last_checked, package_name, description, binary_mtime, binary_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(detected_path) DO UPDATE SET
+                   id                = excluded.id,
+                   manager           = excluded.manager,
+                   current_version   = excluded.current_version,
+                   latest_version    = excluded.latest_version,
+                   update_available  = excluded.update_available,
+                   last_checked      = excluded.last_checked,
+                   update_status     = CASE
+                                          WHEN excluded.update_available != 0 THEN NULL
+                                          ELSE local_cli_tools.update_status
+                                        END,
+                   update_log        = CASE
+                                          WHEN excluded.update_available != 0 THEN NULL
+                                          ELSE local_cli_tools.update_log
+                                        END,
+                   package_name      = excluded.package_name,
+                   description       = COALESCE(excluded.description, local_cli_tools.description),
+                   binary_mtime      = COALESCE(excluded.binary_mtime, local_cli_tools.binary_mtime),
+                   binary_size       = COALESCE(excluded.binary_size, local_cli_tools.binary_size)",
+                params![
+                    row.detected_path,
+                    row.id,
+                    row.manager,
+                    row.current_version,
+                    row.latest_version,
+                    row.update_available as i32,
+                    row.last_checked,
+                    row.package_name,
+                    row.description,
+                    row.binary_mtime,
+                    row.binary_size
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_stale_local_cli_tools(&self, detected_paths: &[String]) -> Result<usize> {
         let keep = detected_paths
             .iter()
             .map(String::as_str)
             .collect::<HashSet<_>>();
-        let mut conn = self.lock_conn();
         let existing = {
+            let conn = self.lock_conn_read();
             let mut stmt = conn.prepare("SELECT detected_path FROM local_cli_tools")?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
+
+        // 释放 DB 连接锁后再执行文件系统探测，避免磁盘 I/O 长时间阻塞其他数据库请求。
+        let stale: Vec<String> = existing
+            .into_iter()
+            .filter(|path| !keep.contains(path.as_str()) && !std::path::Path::new(path).exists())
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.lock_conn();
         let transaction = conn.transaction()?;
         let mut deleted = 0;
-        for path in existing {
-            // Manager discovery can be partial because of a transient command/configuration
-            // failure. Keep an unreported row while its recorded entry point still exists.
-            if !keep.contains(path.as_str()) && !std::path::Path::new(&path).exists() {
-                deleted += transaction.execute(
-                    "DELETE FROM local_cli_tools WHERE detected_path = ?1",
-                    params![path],
-                )?;
-            }
+        for path in &stale {
+            deleted += transaction.execute(
+                "DELETE FROM local_cli_tools WHERE detected_path = ?1",
+                params![path],
+            )?;
         }
         transaction.commit()?;
         Ok(deleted)
@@ -1490,7 +1845,8 @@ impl Database {
         let row = conn
             .query_row(
                 "SELECT id, detected_path, manager, current_version, latest_version,
-                        update_available, last_checked, update_status, update_log, package_name, description
+                        update_available, last_checked, update_status, update_log, package_name, description,
+                        binary_mtime, binary_size
                  FROM local_cli_tools WHERE detected_path = ?1",
                 params![path],
                 |r| {
@@ -1506,6 +1862,8 @@ impl Database {
                         update_log: r.get(8)?,
                         package_name: r.get(9)?,
                         description: r.get(10)?,
+                        binary_mtime: r.get(11)?,
+                        binary_size: r.get(12)?,
                     })
                 },
             )
@@ -1517,7 +1875,8 @@ impl Database {
         let conn = self.lock_conn_read();
         let mut stmt = conn.prepare(
             "SELECT id, detected_path, manager, current_version, latest_version,
-                    update_available, last_checked, update_status, update_log, package_name, description
+                    update_available, last_checked, update_status, update_log, package_name, description,
+                    binary_mtime, binary_size
              FROM local_cli_tools ORDER BY manager, id",
         )?;
         let rows = stmt
@@ -1534,6 +1893,8 @@ impl Database {
                     update_log: r.get(8)?,
                     package_name: r.get(9)?,
                     description: r.get(10)?,
+                    binary_mtime: r.get(11)?,
+                    binary_size: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1586,7 +1947,7 @@ impl Database {
             conn.prepare("SELECT id FROM repositories WHERE last_scanned IS NULL AND enabled = 1")?;
 
         let repo_ids = stmt
-            .query_map([], |row| Ok(row.get(0)?))?
+            .query_map([], |row| row.get(0))?
             .collect::<std::result::Result<Vec<String>, _>>()?;
 
         Ok(repo_ids)
@@ -1753,6 +2114,39 @@ mod tests {
         assert_eq!(skills[0].id, format!("{}::skills/legacy", legacy_url));
         assert!(reopened.repository_url_exists(canonical_url).unwrap());
         assert!(!reopened.repository_url_exists(legacy_url).unwrap());
+    }
+
+    #[test]
+    fn add_repository_is_idempotent_by_url_and_preserves_id_and_http_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::Database::new(dir.path().join("repo-upsert.db")).unwrap();
+
+        let first = Repository::new(
+            "https://github.com/owner/example".to_string(),
+            "first-name".to_string(),
+        );
+        let original_id = first.id.clone();
+        db.add_repository(&first).unwrap();
+        db.update_repository_http_meta(&original_id, Some("main"), Some("\"etag-1\""))
+            .unwrap();
+
+        let second = Repository::new(
+            "https://github.com/owner/example".to_string(),
+            "updated-name".to_string(),
+        );
+        assert_ne!(second.id, original_id);
+        db.add_repository(&second).unwrap();
+
+        let fetched = db
+            .get_repository_by_url("https://github.com/owner/example")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.id, original_id);
+        assert_eq!(fetched.name, "updated-name");
+        assert_eq!(
+            db.get_repository_http_meta(&original_id).unwrap(),
+            (Some("main".to_string()), Some("\"etag-1\"".to_string()))
+        );
     }
 
     /// 回归防线：`Database` 曾用 `RwLock<SyncConnection>` + `unsafe impl Sync`，
@@ -2018,5 +2412,25 @@ mod review_regressions {
             .unwrap();
         assert_eq!(count, 0);
         assert!(db.is_app_migration_completed("test-migration").unwrap());
+    }
+
+    #[test]
+    fn schema_user_version_persists_across_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("schema_v2.db");
+        {
+            let db = Database::new(db_path.clone()).unwrap();
+            let v: i64 = db
+                .lock_conn_read()
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 2);
+        }
+        let reopened = Database::new(db_path).unwrap();
+        let v: i64 = reopened
+            .lock_conn_read()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
     }
 }

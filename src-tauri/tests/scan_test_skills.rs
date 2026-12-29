@@ -39,7 +39,7 @@ fn fixture_kind(name: &str) -> Option<FixtureKind> {
     }
 }
 
-fn read_expectation(dir: &PathBuf) -> FixtureExpectation {
+fn read_expectation(dir: &std::path::Path) -> FixtureExpectation {
     let path = dir.join("expected.json");
     if !path.exists() {
         return FixtureExpectation::default();
@@ -122,7 +122,7 @@ fn scan_all_test_skills() {
 
         match scan_directory(
             dir_str,
-            &format!("test-{}", name.replace('/', "-").replace('\\', "-")),
+            &format!("test-{}", name.replace(['/', '\\'], "-")),
             "en",
             ScanOptions::default(),
         ) {

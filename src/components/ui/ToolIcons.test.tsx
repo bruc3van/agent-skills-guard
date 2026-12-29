@@ -29,11 +29,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
-
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (k: string, opts?: Record<string, unknown>) =>
-      opts && opts.path ? `${k}:${opts.path}` : k,
+    t: (k: string, opts?: Record<string, unknown>) => (opts && opts.path ? `${k}:${opts.path}` : k),
     i18n: { language: "en" },
   }),
 }));

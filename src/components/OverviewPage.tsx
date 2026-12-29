@@ -1,10 +1,10 @@
 import { scanReviewGroup } from "@/lib/security-utils";
-import { useState, useMemo, startTransition } from "react";
+import { useState, useMemo, useCallback, startTransition } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Loader2, CheckCircle, Shield, X } from "lucide-react";
 import type { SkillScanResult } from "@/types/security";
-import type { Plugin, Skill, Repository } from "@/types";
+import type { Plugin, Skill } from "@/types";
 import { api } from "@/lib/api";
 import { StatisticsCards } from "./overview/StatisticsCards";
 import { ScanStatusCard } from "./overview/ScanStatusCard";
@@ -13,14 +13,29 @@ import { IssuesList } from "./overview/IssuesList";
 import { appToast } from "@/lib/toast";
 import { GroupCard, GroupCardItem } from "./ui/GroupCard";
 import type { SecurityReport } from "@/types/security";
-import { useClaudeMarketplaces, usePlugins } from "@/hooks/usePlugins";
-import { useInstalledSkills } from "@/hooks/useSkills";
+import {
+  pluginsCachedQueryKey,
+  pluginsQueryKey,
+  useClaudeMarketplaces,
+  usePlugins,
+} from "@/hooks/usePlugins";
+import {
+  INSTALLED_SKILLS_QUERY_KEY,
+  SCAN_RESULTS_QUERY_KEY,
+  SKILLS_CATALOG_QUERY_KEY,
+  useInstalledSkills,
+  useScanResults,
+} from "@/hooks/useSkills";
+import { useRepositories } from "@/hooks/useRepositories";
 import { getScanConcurrency } from "@/lib/storage";
+import { useTaskQueue } from "@/contexts/TaskQueueContext";
+import { CardGridSkeleton } from "./ui/CardGridSkeleton";
 import { groupSkillsByName, getSkillGroupKey } from "@/lib/installed-skills";
 
 export function OverviewPage() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
+  const { startTask, updateTask, finishTask, failTask } = useTaskQueue();
   const scanStatusQueryKey = ["overview", "scan-status"];
   const defaultScanStatus = {
     isScanning: false,
@@ -55,28 +70,11 @@ export function OverviewPage() {
     });
   };
 
-  // 必须走 useInstalledSkills：它统一了这个 key 的缓存策略。
-  // 这里若另起一个裸 useQuery，会拿到默认的 staleTime: 0 + refetchOnMount，
-  // 于是每次进入总览页都重新触发一轮全盘磁盘 reconcile，
-  // 把 useInstalledSkills 的 30s 缓存优化整个抵消掉。
   const { data: installedSkills = [] } = useInstalledSkills();
-
-  const { data: repositories = [] } = useQuery<Repository[]>({
-    queryKey: ["repositories"],
-    queryFn: api.getRepositories,
-  });
-
+  const { data: repositories = [] } = useRepositories();
   const { data: plugins = [], isLoading: isPluginsLoading } = usePlugins({ mode: "cached" });
-
-  // Marketplace discovery shells out to Claude CLI and can be delayed by another
-  // plugin-manager operation. It is supplementary overview data, so don't let it
-  // hold the whole page behind a spinner while the CLI request is still pending.
   const { data: marketplaces = [] } = useClaudeMarketplaces();
-
-  const { data: scanResults = [], isLoading: isScanResultsLoading } = useQuery<SkillScanResult[]>({
-    queryKey: ["scanResults"],
-    queryFn: api.getScanResults,
-  });
+  const { data: scanResults = [], isLoading: isScanResultsLoading } = useScanResults();
 
   const uniqueInstalledSkills = useMemo(() => {
     return groupSkillsByName(installedSkills);
@@ -113,6 +111,9 @@ export function OverviewPage() {
 
   const scanMutation = useMutation({
     mutationFn: async (mode: "full" | "pending") => {
+      const taskId = startTask(
+        mode === "pending" ? t("overview.scanStatus.scanContinue") : t("overview.rescan")
+      );
       setScanStatus(() => ({
         isScanning: true,
         itemProgress: { scanned: 0, total: 0 },
@@ -121,189 +122,215 @@ export function OverviewPage() {
       let scannedPluginsCount = 0;
       let failedSkillsCount = 0;
       let failedPluginsCount = 0;
+      let completedTaskItems = 0;
+      let totalTaskItems = 0;
 
-      const scanConcurrency = getScanConcurrency();
+      try {
+        const scanConcurrency = getScanConcurrency();
 
-      const runWithConcurrency = async <T,>(
-        items: T[],
-        limit: number,
-        worker: (item: T) => Promise<void>
-      ) => {
-        const maxWorkers = Math.max(1, Math.min(limit, items.length));
-        let nextIndex = 0;
+        const runWithConcurrency = async <T,>(
+          items: T[],
+          limit: number,
+          worker: (item: T) => Promise<void>
+        ) => {
+          const maxWorkers = Math.max(1, Math.min(limit, items.length));
+          let nextIndex = 0;
 
-        const workers = Array.from({ length: maxWorkers }, async () => {
-          while (true) {
-            const currentIndex = nextIndex;
-            nextIndex += 1;
-            if (currentIndex >= items.length) {
-              break;
+          const workers = Array.from({ length: maxWorkers }, async () => {
+            while (true) {
+              const currentIndex = nextIndex;
+              nextIndex += 1;
+              if (currentIndex >= items.length) {
+                break;
+              }
+              await worker(items[currentIndex]);
             }
-            await worker(items[currentIndex]);
+          });
+
+          await Promise.all(workers);
+        };
+
+        const scanPluginItems = async (items: Plugin[]) => {
+          try {
+            await runWithConcurrency(items, scanConcurrency, async (plugin) => {
+              try {
+                await api.scanInstalledPlugin(plugin.id, i18n.language, undefined, true);
+                scannedPluginsCount += 1;
+              } catch (e) {
+                failedPluginsCount += 1;
+                console.error("扫描插件失败:", plugin.name, e);
+              } finally {
+                completedTaskItems += 1;
+                updateTask(taskId, {
+                  progress: { done: completedTaskItems, total: totalTaskItems },
+                });
+                setScanStatus((prev) => {
+                  const next =
+                    prev.itemProgress.total > 0
+                      ? Math.min(prev.itemProgress.total, prev.itemProgress.scanned + 1)
+                      : 0;
+                  return {
+                    ...prev,
+                    itemProgress: { ...prev.itemProgress, scanned: next },
+                  };
+                });
+              }
+            });
+          } catch (error: any) {
+            console.error("扫描插件失败:", error);
           }
+        };
+
+        const scanSkillItems = async (items: Skill[]): Promise<SkillScanResult[]> => {
+          const results: SkillScanResult[] = [];
+          try {
+            await runWithConcurrency(items, scanConcurrency, async (skill) => {
+              try {
+                const result = await api.scanInstalledSkill(skill.id, i18n.language);
+                results.push(result);
+              } catch (e) {
+                failedSkillsCount += 1;
+                console.error("扫描技能失败:", skill.name, e);
+              } finally {
+                completedTaskItems += 1;
+                updateTask(taskId, {
+                  progress: { done: completedTaskItems, total: totalTaskItems },
+                });
+                setScanStatus((prev) => {
+                  const next =
+                    prev.itemProgress.total > 0
+                      ? Math.min(prev.itemProgress.total, prev.itemProgress.scanned + 1)
+                      : 0;
+                  return {
+                    ...prev,
+                    itemProgress: { ...prev.itemProgress, scanned: next },
+                  };
+                });
+              }
+            });
+          } catch (error: any) {
+            console.error("扫描技能失败:", error);
+          }
+          return results;
+        };
+
+        // Re-fetch current data inside mutation to avoid stale closures
+        let currentSkills: Skill[] = [];
+        try {
+          const rawSkills = await api.getInstalledSkills();
+          currentSkills = groupSkillsByName(rawSkills);
+        } catch (error: any) {
+          console.error("获取已安装技能失败:", error);
+        }
+
+        let currentPlugins: Plugin[] = [];
+        try {
+          const latestPlugins = await api.getPluginsCached();
+          currentPlugins = latestPlugins.filter((p) => p.installed);
+        } catch (error: any) {
+          console.error("获取已安装插件失败:", error);
+        }
+
+        const pendingSkillsToScan = currentSkills.filter(
+          (skill) => skill.installed && skill.security_score == null
+        );
+        const pendingPluginsToScan = currentPlugins.filter(
+          (plugin) => plugin.installed && plugin.security_score == null
+        );
+
+        const scanSkills = mode === "pending" ? pendingSkillsToScan : currentSkills;
+        const scanPlugins = mode === "pending" ? pendingPluginsToScan : currentPlugins;
+
+        const totalItems = scanSkills.length + scanPlugins.length;
+        totalTaskItems = totalItems;
+        updateTask(taskId, { progress: { done: 0, total: totalItems } });
+        setScanStatus((prev) => ({
+          ...prev,
+          itemProgress: { scanned: 0, total: totalItems },
+        }));
+
+        await scanPluginItems(scanPlugins);
+        const results = await scanSkillItems(scanSkills);
+
+        // Background tasks: discover local skills, sync plugins & marketplaces
+        const backgroundLocalSkills = api.scanLocalSkills().catch((error) => {
+          console.error("本地技能发现失败:", error);
+          if (mode === "full") {
+            appToast.error(t("overview.scan.localSkillsFailed", { error: error.message }), {
+              duration: 4000,
+            });
+          }
+          return [] as Skill[];
         });
 
-        await Promise.all(workers);
-      };
+        const backgroundPluginsSync = api.getPlugins(i18n.language).catch((error) => {
+          console.error("插件 CLI 同步失败:", error);
+          return null;
+        });
 
-      const scanPluginItems = async (items: Plugin[]) => {
-        try {
-          await runWithConcurrency(items, scanConcurrency, async (plugin) => {
-            try {
-              await api.scanInstalledPlugin(plugin.id, i18n.language, undefined, true);
-              scannedPluginsCount += 1;
-            } catch (e) {
-              failedPluginsCount += 1;
-              console.error("扫描插件失败:", plugin.name, e);
-            } finally {
-              setScanStatus((prev) => {
-                const next =
-                  prev.itemProgress.total > 0
-                    ? Math.min(prev.itemProgress.total, prev.itemProgress.scanned + 1)
-                    : 0;
-                return {
-                  ...prev,
-                  itemProgress: { ...prev.itemProgress, scanned: next },
-                };
-              });
-            }
-          });
-        } catch (error: any) {
-          console.error("扫描插件失败:", error);
-        }
-      };
+        const backgroundMarketplaces = api.getClaudeMarketplaces().catch((error) => {
+          console.error("Marketplace 同步失败:", error);
+          return null;
+        });
 
-      const scanSkillItems = async (items: Skill[]): Promise<SkillScanResult[]> => {
-        const results: SkillScanResult[] = [];
-        try {
-          await runWithConcurrency(items, scanConcurrency, async (skill) => {
-            try {
-              const result = await api.scanInstalledSkill(skill.id, i18n.language);
-              results.push(result);
-            } catch (e) {
-              failedSkillsCount += 1;
-              console.error("扫描技能失败:", skill.name, e);
-            } finally {
-              setScanStatus((prev) => {
-                const next =
-                  prev.itemProgress.total > 0
-                    ? Math.min(prev.itemProgress.total, prev.itemProgress.scanned + 1)
-                    : 0;
-                return {
-                  ...prev,
-                  itemProgress: { ...prev.itemProgress, scanned: next },
-                };
-              });
-            }
-          });
-        } catch (error: any) {
-          console.error("扫描技能失败:", error);
-        }
-        return results;
-      };
+        const [localSkillsRaw, syncedPlugins, syncedMarketplaces] = await Promise.all([
+          backgroundLocalSkills,
+          backgroundPluginsSync,
+          backgroundMarketplaces,
+        ]);
+        const localSkills = groupSkillsByName(localSkillsRaw);
 
-      // Re-fetch current data inside mutation to avoid stale closures
-      let currentSkills: Skill[] = [];
-      try {
-        const rawSkills = await api.getInstalledSkills();
-        currentSkills = groupSkillsByName(rawSkills);
-      } catch (error: any) {
-        console.error("获取已安装技能失败:", error);
-      }
-
-      let currentPlugins: Plugin[] = [];
-      try {
-        const latestPlugins = await api.getPluginsCached();
-        currentPlugins = latestPlugins.filter((p) => p.installed);
-      } catch (error: any) {
-        console.error("获取已安装插件失败:", error);
-      }
-
-      const pendingSkillsToScan = currentSkills.filter(
-        (skill) => skill.installed && skill.security_score == null
-      );
-      const pendingPluginsToScan = currentPlugins.filter(
-        (plugin) => plugin.installed && plugin.security_score == null
-      );
-
-      const scanSkills = mode === "pending" ? pendingSkillsToScan : currentSkills;
-      const scanPlugins = mode === "pending" ? pendingPluginsToScan : currentPlugins;
-
-      const totalItems = scanSkills.length + scanPlugins.length;
-      setScanStatus((prev) => ({
-        ...prev,
-        itemProgress: { scanned: 0, total: totalItems },
-      }));
-
-      await scanPluginItems(scanPlugins);
-      const results = await scanSkillItems(scanSkills);
-
-      // Background tasks: discover local skills, sync plugins & marketplaces
-      const backgroundLocalSkills = api.scanLocalSkills().catch((error) => {
-        console.error("本地技能发现失败:", error);
-        if (mode === "full") {
-          appToast.error(t("overview.scan.localSkillsFailed", { error: error.message }), {
-            duration: 4000,
+        if (syncedPlugins !== null) {
+          queryClient.setQueryData(pluginsQueryKey(i18n.language), syncedPlugins);
+          queryClient.setQueryData(pluginsCachedQueryKey(i18n.language), syncedPlugins);
+        } else {
+          await queryClient.refetchQueries({
+            queryKey: pluginsCachedQueryKey(i18n.language),
+            exact: true,
           });
         }
-        return [] as Skill[];
-      });
+        if (syncedMarketplaces !== null) {
+          queryClient.setQueryData(["claudeMarketplaces"], syncedMarketplaces);
+        }
 
-      const backgroundPluginsSync = api.getPlugins(i18n.language).catch((error) => {
-        console.error("插件 CLI 同步失败:", error);
-        return [] as Plugin[];
-      });
+        await Promise.all([
+          queryClient.refetchQueries({ queryKey: INSTALLED_SKILLS_QUERY_KEY, exact: true }),
+          queryClient.refetchQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true }),
+          queryClient.refetchQueries({ queryKey: SCAN_RESULTS_QUERY_KEY, exact: true }),
+        ]);
 
-      const backgroundMarketplaces = api.getClaudeMarketplaces().catch((error) => {
-        console.error("Marketplace 同步失败:", error);
-        return [];
-      });
+        const localSkillsCount = currentSkills.length;
+        const installedPluginsCount =
+          syncedPlugins !== null
+            ? syncedPlugins.filter((p) => p.installed).length
+            : currentPlugins.length;
 
-      const [localSkillsRaw] = await Promise.all([
-        backgroundLocalSkills,
-        backgroundPluginsSync,
-        backgroundMarketplaces,
-      ]);
-      const localSkills = groupSkillsByName(localSkillsRaw);
+        // Build a set of group keys already covered by explicit scan results
+        const currentSkillIdToKey = new Map(currentSkills.map((s) => [s.id, getSkillGroupKey(s)]));
+        const scannedGroupKeys = new Set(
+          results.map((r) => currentSkillIdToKey.get(r.skill_id) ?? `id::${r.skill_id}`)
+        );
+        const extraLocalScannedCount = localSkills.filter(
+          (skill) => !scannedGroupKeys.has(getSkillGroupKey(skill))
+        ).length;
 
-      // Refresh all queries
-      await queryClient.refetchQueries({ queryKey: ["skills", "installed"] });
-      await queryClient.refetchQueries({ queryKey: ["skills"] });
-      await queryClient.refetchQueries({ queryKey: ["plugins"] });
-      await queryClient.refetchQueries({ queryKey: ["claudeMarketplaces"] });
-
-      // Use pre-scan count to match scannedCount semantics
-      const localSkillsCount = currentSkills.length;
-
-      let installedPluginsCount = 0;
-      try {
-        const latestPlugins = await api.getPluginsCached();
-        installedPluginsCount = latestPlugins.filter((p) => p.installed).length;
-      } catch (error: any) {
-        console.error("刷新已安装插件失败:", error);
-        installedPluginsCount = currentPlugins.length;
+        return {
+          taskId,
+          results,
+          localSkillsCount,
+          installedPluginsCount,
+          scannedPluginsCount,
+          extraLocalScannedCount,
+          failedSkillsCount,
+          failedPluginsCount,
+        };
+      } catch (error: unknown) {
+        failTask(taskId, error instanceof Error ? error.message : String(error));
+        throw error;
       }
-
-      // Build a set of group keys already covered by explicit scan results
-      const currentSkillIdToKey = new Map(currentSkills.map((s) => [s.id, getSkillGroupKey(s)]));
-      const scannedGroupKeys = new Set(
-        results.map((r) => currentSkillIdToKey.get(r.skill_id) ?? `id::${r.skill_id}`)
-      );
-      const extraLocalScannedCount = localSkills.filter(
-        (skill) => !scannedGroupKeys.has(getSkillGroupKey(skill))
-      ).length;
-
-      return {
-        results,
-        localSkillsCount,
-        installedPluginsCount,
-        scannedPluginsCount,
-        extraLocalScannedCount,
-        failedSkillsCount,
-        failedPluginsCount,
-      };
     },
     onSuccess: ({
+      taskId,
       results,
       localSkillsCount,
       installedPluginsCount,
@@ -312,11 +339,6 @@ export function OverviewPage() {
       failedSkillsCount,
       failedPluginsCount,
     }) => {
-      queryClient.invalidateQueries({ queryKey: ["scanResults"] });
-      queryClient.invalidateQueries({ queryKey: ["skills"] });
-      queryClient.invalidateQueries({ queryKey: ["skills", "installed"] });
-      queryClient.invalidateQueries({ queryKey: ["plugins"] });
-      queryClient.invalidateQueries({ queryKey: ["claudeMarketplaces"] });
       const hasFailures = failedSkillsCount > 0 || failedPluginsCount > 0;
       const toastMessage = hasFailures
         ? t("overview.scan.partialCompleted", {
@@ -332,8 +354,10 @@ export function OverviewPage() {
             scannedPluginsCount,
           });
       if (hasFailures) {
+        finishTask(taskId, toastMessage);
         appToast.warning(toastMessage, { duration: 5000 });
       } else {
+        finishTask(taskId, toastMessage);
         appToast.success(toastMessage, { duration: 4000 });
       }
     },
@@ -463,38 +487,43 @@ export function OverviewPage() {
       });
   }, [combinedIssues, filterLevel]);
 
-  const handleOpenDirectory = async (
-    item: SkillScanResult & { kind: "skill" | "plugin"; local_path?: string }
-  ) => {
-    try {
-      if (item.kind === "skill") {
-        const skill = uniqueInstalledSkills.find((s) => s.id === item.skill_id);
-        if (skill?.local_path) {
-          await api.openSkillDirectory(skill.local_path);
+  const handleOpenDirectory = useCallback(
+    async (item: SkillScanResult & { kind: "skill" | "plugin"; local_path?: string }) => {
+      try {
+        if (item.kind === "skill") {
+          const skill = uniqueInstalledSkills.find((s) => s.id === item.skill_id);
+          if (skill?.local_path) {
+            await api.openSkillDirectory(skill.local_path);
+          } else {
+            appToast.error(t("skills.folder.skillPathNotFound"), {
+              duration: 4000,
+            });
+          }
         } else {
-          appToast.error(t("skills.folder.skillPathNotFound"), {
-            duration: 4000,
-          });
+          const path = item.local_path;
+          if (path) {
+            await api.openSkillDirectory(path);
+          } else {
+            appToast.error(t("skills.folder.pluginPathNotFound"), {
+              duration: 4000,
+            });
+          }
         }
-      } else {
-        const path = item.local_path;
-        if (path) {
-          await api.openSkillDirectory(path);
-        } else {
-          appToast.error(t("skills.folder.pluginPathNotFound"), {
-            duration: 4000,
-          });
-        }
+      } catch (error: any) {
+        appToast.error(t("skills.folder.openFailed", { error: error.message }), { duration: 4000 });
       }
-    } catch (error: any) {
-      appToast.error(t("skills.folder.openFailed", { error: error.message }), { duration: 4000 });
-    }
-  };
+    },
+    [t, uniqueInstalledSkills]
+  );
 
   if (isScanResultsLoading || isPluginsLoading) {
     return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="w-8 h-8 animate-spin text-primary" />
+      <div className="flex flex-col gap-8">
+        <div className="h-9 w-48 rounded-lg bg-secondary animate-pulse" />
+        <CardGridSkeleton
+          count={4}
+          columnsClassName="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"
+        />
       </div>
     );
   }
@@ -507,11 +536,14 @@ export function OverviewPage() {
           <h1 className="text-headline text-foreground">{t("overview.title")}</h1>
         </div>
         <button
-          onClick={() => scanMutation.mutate(hasPendingItems ? "pending" : "full")}
-          disabled={isScanning}
+          onClick={() => {
+            if (isScanning || scanMutation.isPending) return;
+            scanMutation.mutate(hasPendingItems ? "pending" : "full");
+          }}
+          disabled={isScanning || scanMutation.isPending}
           className="apple-button-primary flex items-center gap-2"
         >
-          {isScanning ? (
+          {isScanning || scanMutation.isPending ? (
             <Loader2 className="w-4 h-4 animate-spin" />
           ) : (
             <Shield className="w-4 h-4" />

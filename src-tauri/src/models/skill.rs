@@ -84,13 +84,3 @@ impl Skill {
         "unknown".to_string()
     }
 }
-
-/// Skill 安装状态
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SkillStatus {
-    NotInstalled,
-    Installing,
-    Installed,
-    Failed,
-    UpdateAvailable,
-}

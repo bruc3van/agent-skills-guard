@@ -54,20 +54,6 @@ export const api = {
     return safeInvoke(invoke<Skill[]>("get_installed_skills"));
   },
 
-  async installSkill(
-    skillId: string,
-    installPath?: string,
-    allowPartialScan = false
-  ): Promise<void> {
-    return safeInvoke(
-      invoke<void>("install_skill", {
-        skillId,
-        installPath: installPath || null,
-        allowPartialScan,
-      })
-    );
-  },
-
   async prepareSkillInstallation(skillId: string, locale: string): Promise<SecurityReport> {
     return safeInvokeValidated(
       invoke<unknown>("prepare_skill_installation", {
@@ -110,29 +96,12 @@ export const api = {
     return safeInvokeValidated(invoke<unknown>("get_scan_results"), skillScanResultSchema.array());
   },
 
-  async scanAllInstalledSkills(
-    locale: string,
-    scanParallelism?: number
-  ): Promise<SkillScanResult[]> {
-    return safeInvokeValidated(
-      invoke<unknown>("scan_all_installed_skills", {
-        locale,
-        scanParallelism: scanParallelism ?? null,
-      }),
-      skillScanResultSchema.array()
-    );
-  },
-
   async uninstallSkill(skillId: string): Promise<void> {
     return safeInvoke(invoke<void>("uninstall_skill", { skillId }));
   },
 
   async uninstallSkillPath(skillId: string, path: string): Promise<void> {
     return safeInvoke(invoke<void>("uninstall_skill_path", { skillId, path }));
-  },
-
-  async deleteSkill(skillId: string): Promise<void> {
-    return safeInvoke(invoke<void>("delete_skill", { skillId }));
   },
 
   // Scan local skills directory
@@ -146,10 +115,6 @@ export const api = {
   },
 
   // 缓存管理
-  async clearRepositoryCache(repoId: string): Promise<void> {
-    return safeInvoke(invoke<void>("clear_repository_cache", { repoId }));
-  },
-
   async clearAllRepositoryCaches(): Promise<ClearAllCachesResult> {
     return safeInvoke(invoke<ClearAllCachesResult>("clear_all_repository_caches"));
   },
@@ -192,10 +157,6 @@ export const api = {
         categoryIds: categoryIds || null,
       })
     );
-  },
-
-  async isRepositoryAdded(url: string): Promise<boolean> {
-    return safeInvoke(invoke<boolean>("is_repository_added", { url }));
   },
 
   // Skill Update APIs
@@ -345,20 +306,6 @@ export const api = {
     );
   },
 
-  async scanAllInstalledPlugins(
-    locale: string,
-    claudeCommand?: string,
-    scanParallelism?: number
-  ): Promise<string[]> {
-    return safeInvoke(
-      invoke<string[]>("scan_all_installed_plugins", {
-        locale,
-        claudeCommand: claudeCommand || null,
-        scanParallelism: scanParallelism ?? null,
-      })
-    );
-  },
-
   async scanInstalledSkill(skillId: string, locale: string): Promise<SkillScanResult> {
     return safeInvoke(invoke<SkillScanResult>("scan_installed_skill", { skillId, locale }));
   },
@@ -377,10 +324,6 @@ export const api = {
         skipSync: skipSync ?? null,
       })
     );
-  },
-
-  async countScanFiles(dirPath: string, skipReadme = true): Promise<number> {
-    return safeInvoke(invoke<number>("count_scan_files", { dirPath, skipReadme }));
   },
 
   // Reset

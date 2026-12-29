@@ -223,13 +223,19 @@ export function SkillSecurityDialog({
                 {/* Kind 计数 */}
                 <div className="flex gap-4 text-xs text-muted-foreground">
                   {kindCounts.security > 0 && (
-                    <span className="text-destructive">Security: {kindCounts.security}</span>
+                    <span className="text-destructive">
+                      {t("security.kinds.security")}: {kindCounts.security}
+                    </span>
                   )}
                   {kindCounts.auditability > 0 && (
-                    <span className="text-warning">Auditability: {kindCounts.auditability}</span>
+                    <span className="text-warning">
+                      {t("security.kinds.auditability")}: {kindCounts.auditability}
+                    </span>
                   )}
                   {kindCounts.structure > 0 && (
-                    <span className="text-muted-foreground">Structure: {kindCounts.structure}</span>
+                    <span className="text-muted-foreground">
+                      {t("security.kinds.structure")}: {kindCounts.structure}
+                    </span>
                   )}
                 </div>
               </div>

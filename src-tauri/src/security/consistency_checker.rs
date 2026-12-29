@@ -8,7 +8,7 @@
 //! - `check_description_quality`: description 泛化/质量检查
 
 use lazy_regex::{lazy_regex, Lazy};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::sync::LazyLock;
 
 use crate::models::security::{Finding, FindingKind, IssueSeverity, ThreatCategory};
@@ -21,73 +21,76 @@ const ANALYZER_NAME: &str = "consistency_checker";
 
 // ── 正则表达式 ──
 
-// Read 能力模式
-static RE_READ: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r#"open\(.*['"]r"#).expect("RE_READ"),
-        Regex::new(r"\.read\(\)").expect("RE_READ"),
-        Regex::new(r"\.read_text\(").expect("RE_READ"),
-        Regex::new(r"\.read_bytes\(").expect("RE_READ"),
-    ]
+const CAP_READ: u8 = 1 << 0;
+const CAP_WRITE: u8 = 1 << 1;
+const CAP_BASH: u8 = 1 << 2;
+const CAP_GREP: u8 = 1 << 3;
+const CAP_GLOB: u8 = 1 << 4;
+const CAP_NETWORK: u8 = 1 << 5;
+
+struct CapabilityMatcher {
+    set: RegexSet,
+    pattern_flags: Vec<u8>,
+}
+
+/// 将 6 类能力正则合并为单次 RegexSet 扫描，按位掩码汇总命中结果
+static CAPABILITY_MATCHER: LazyLock<CapabilityMatcher> = LazyLock::new(|| {
+    let entries: &[(&str, u8)] = &[
+        // Read
+        (r#"open\(.*['"]r"#, CAP_READ),
+        (r"\.read\(\)", CAP_READ),
+        (r"\.read_text\(", CAP_READ),
+        (r"\.read_bytes\(", CAP_READ),
+        // Write
+        (r#"open\(.*['"]w"#, CAP_WRITE),
+        (r"\.write\(", CAP_WRITE),
+        (r"\.writelines\(", CAP_WRITE),
+        (r"\.write_text\(", CAP_WRITE),
+        (r"\.write_bytes\(", CAP_WRITE),
+        // Bash
+        (r"subprocess\.(run|call|Popen)", CAP_BASH),
+        (r"os\.system", CAP_BASH),
+        (r"shell\s*=\s*True", CAP_BASH),
+        (r"os\.popen", CAP_BASH),
+        (r"(?i)\bbash\b", CAP_BASH),
+        (r"(?i)\bsh\s+-c\b", CAP_BASH),
+        (r"(?i)\b(?:/bin/)?sh\b\s+", CAP_BASH),
+        (r"(?i)\bexec\s+", CAP_BASH),
+        (r"(?i)\b(?:pwsh|powershell)\b", CAP_BASH),
+        // Grep
+        (r"re\.(search|findall|match|finditer|sub)\(", CAP_GREP),
+        (r"\bgrep\b", CAP_GREP),
+        // Glob
+        (r"glob\.glob", CAP_GLOB),
+        (r"\.rglob\(", CAP_GLOB),
+        (r"\.glob\(", CAP_GLOB),
+        (r"fnmatch\.", CAP_GLOB),
+        // Network
+        (r"requests\.(get|post|put|delete)", CAP_NETWORK),
+        (r"urllib\.(request|error)", CAP_NETWORK),
+        (
+            r"from\s+urllib\s+import\s+[^\n]*\b(request|error)\b",
+            CAP_NETWORK,
+        ),
+        (r"\burlopen\s*\(", CAP_NETWORK),
+        (r"httpx", CAP_NETWORK),
+        (r"aiohttp", CAP_NETWORK),
+        (r"socket\.connect", CAP_NETWORK),
+    ];
+
+    let patterns: Vec<&str> = entries.iter().map(|(p, _)| *p).collect();
+    let pattern_flags: Vec<u8> = entries.iter().map(|(_, flag)| *flag).collect();
+    let set = RegexSet::new(patterns).expect("CAPABILITY_MATCHER");
+    CapabilityMatcher { set, pattern_flags }
 });
 
-// Write 能力模式
-static RE_WRITE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r#"open\(.*['"]w"#).expect("RE_WRITE"),
-        Regex::new(r"\.write\(").expect("RE_WRITE"),
-        Regex::new(r"\.writelines\(").expect("RE_WRITE"),
-        Regex::new(r"\.write_text\(").expect("RE_WRITE"),
-        Regex::new(r"\.write_bytes\(").expect("RE_WRITE"),
-    ]
-});
-
-// Bash/进程执行能力模式（Python + shell 脚本）
-static RE_BASH: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"subprocess\.(run|call|Popen)").expect("RE_BASH"),
-        Regex::new(r"os\.system").expect("RE_BASH"),
-        Regex::new(r"shell\s*=\s*True").expect("RE_BASH"),
-        Regex::new(r"os\.popen").expect("RE_BASH"),
-        Regex::new(r"(?i)\bbash\b").expect("RE_BASH"),
-        Regex::new(r"(?i)\bsh\s+-c\b").expect("RE_BASH"),
-        Regex::new(r"(?i)\b(?:/bin/)?sh\b\s+").expect("RE_BASH"),
-        Regex::new(r"(?i)\bexec\s+").expect("RE_BASH"),
-        Regex::new(r"(?i)\b(?:pwsh|powershell)\b").expect("RE_BASH"),
-    ]
-});
-
-// Grep/正则能力模式
-static RE_GREP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"re\.(search|findall|match|finditer|sub)\(").expect("RE_GREP"),
-        Regex::new(r"\bgrep\b").expect("RE_GREP"),
-    ]
-});
-
-// Glob 能力模式
-static RE_GLOB: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"glob\.glob").expect("RE_GLOB"),
-        Regex::new(r"\.rglob\(").expect("RE_GLOB"),
-        Regex::new(r"\.glob\(").expect("RE_GLOB"),
-        Regex::new(r"fnmatch\.").expect("RE_GLOB"),
-    ]
-});
-
-// Network 能力模式（始终检查，不区分 allowed_tools）
-static RE_NETWORK: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"requests\.(get|post|put|delete)").expect("RE_NETWORK"),
-        // urllib 只认真正发起请求的子模块：urllib.parse 是纯本地 URL 编解码，不联网
-        Regex::new(r"urllib\.(request|error)").expect("RE_NETWORK"),
-        Regex::new(r"from\s+urllib\s+import\s+[^\n]*\b(request|error)\b").expect("RE_NETWORK"),
-        Regex::new(r"\burlopen\s*\(").expect("RE_NETWORK"),
-        Regex::new(r"httpx").expect("RE_NETWORK"),
-        Regex::new(r"aiohttp").expect("RE_NETWORK"),
-        Regex::new(r"socket\.connect").expect("RE_NETWORK"),
-    ]
-});
+fn detect_capabilities(content: &str) -> u8 {
+    let mut mask = 0u8;
+    for idx in CAPABILITY_MATCHER.set.matches(content) {
+        mask |= CAPABILITY_MATCHER.pattern_flags[idx];
+    }
+    mask
+}
 
 /// 真正建立连接的 socket 调用（区别于 `socket.AF_INET` 这类常量引用）
 static RE_SOCKET_NET: Lazy<Regex> = lazy_regex!(r"socket\.(socket|connect|create_connection)\s*\(");
@@ -152,14 +155,9 @@ fn tool_matches_capability(tool: &str, capability: &str) -> bool {
 
 // ── 代码内容匹配 ──
 
-/// 检查代码内容是否匹配指定的正则模式列表
-fn matches_any(content: &str, patterns: &[Regex]) -> bool {
-    patterns.iter().any(|re| re.is_match(content))
-}
-
 /// 代码是否使用网络（排除仅 localhost 的开发/健康检查流量）
-fn uses_network_excluding_localhost(content: &str) -> bool {
-    if !matches_any(content, &*RE_NETWORK) {
+fn uses_network_excluding_localhost(content: &str, cap_mask: u8) -> bool {
+    if (cap_mask & CAP_NETWORK) == 0 {
         return false;
     }
     for m in RE_HTTP_URL.find_iter(content) {
@@ -248,37 +246,67 @@ fn make_finding(
     })
 }
 
-/// 读取脚本文件内容，返回 (文件路径, 内容) 列表
-fn read_script_contents(ctx: &SkillContext) -> Vec<(String, String)> {
-    let mut contents = Vec::new();
+struct ScannedScript {
+    file_path: String,
+    cap_mask: u8,
+    uses_external_network: bool,
+}
+
+/// 读取脚本文件内容并单次计算能力位掩码，避免多检查项重复读取与重复扫描
+fn scan_script_capabilities(ctx: &SkillContext) -> Vec<ScannedScript> {
+    let mut results = Vec::new();
     for file in &ctx.files {
         if file.file_type == SkillFileType::Script && !file.is_binary {
             if let Some(content) = ctx.read_text_file(file) {
-                let rel = file.relative_path.to_string_lossy().to_string();
-                contents.push((rel, content));
+                let cap_mask = detect_capabilities(&content);
+                let uses_external_network = uses_network_excluding_localhost(&content, cap_mask);
+                results.push(ScannedScript {
+                    file_path: file.relative_path.to_string_lossy().to_string(),
+                    cap_mask,
+                    uses_external_network,
+                });
             }
         }
     }
-    contents
+    results
 }
 
 // ── 公共接口 ──
 
 /// 对 SkillContext 执行一致性检查，返回所有 Finding
 pub fn check(ctx: &SkillContext) -> Vec<Finding> {
+    check_with_options(ctx, true)
+}
+
+/// 按需执行一致性检查；默认非严格结构模式下跳过全属 `Structure` 的 description 质量检查
+pub fn check_with_options(ctx: &SkillContext, include_description_quality: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
-    findings.extend(check_allowed_tools(ctx));
-    findings.extend(check_manifest_consistency(ctx));
-    findings.extend(check_description_quality(ctx));
+    if ctx.manifest.is_some() {
+        let scripts = scan_script_capabilities(ctx);
+        findings.extend(check_allowed_tools_with_scripts(ctx, &scripts));
+        findings.extend(check_manifest_consistency_with_scripts(ctx, &scripts));
+    }
+    if include_description_quality {
+        findings.extend(check_description_quality(ctx));
+    }
     findings
 }
 
 /// 检查 allowed-tools 声明与代码实际行为的一致性
-///
-/// 只扫描脚本文件（SkillFileType::Script），不扫描文档。
-/// 对每种能力：若该能力在 allowed_tools 中声明则跳过，
-/// 若不在声明中但代码匹配了对应模式则产生 finding。
+#[cfg(test)]
 fn check_allowed_tools(ctx: &SkillContext) -> Vec<Finding> {
+    if ctx
+        .manifest
+        .as_ref()
+        .is_none_or(|m| m.allowed_tools.is_empty())
+    {
+        return Vec::new();
+    }
+    let scripts = scan_script_capabilities(ctx);
+    check_allowed_tools_with_scripts(ctx, &scripts)
+}
+
+fn check_allowed_tools_with_scripts(ctx: &SkillContext, scripts: &[ScannedScript]) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     let allowed_tools = match ctx.manifest.as_ref() {
@@ -286,14 +314,11 @@ fn check_allowed_tools(ctx: &SkillContext) -> Vec<Finding> {
         _ => return findings, // 无声明则跳过
     };
 
-    let script_contents = read_script_contents(ctx);
-
-    // 定义所有能力检查项：(rule_id, severity, capability_name, patterns)
     struct CapabilityCheck<'a> {
         rule_id: &'a str,
         severity: IssueSeverity,
         capability: &'a str,
-        patterns: &'a [Regex],
+        flag: u8,
     }
 
     let checks = [
@@ -301,52 +326,50 @@ fn check_allowed_tools(ctx: &SkillContext) -> Vec<Finding> {
             rule_id: "ALLOWED_TOOLS_READ_VIOLATION",
             severity: IssueSeverity::Medium,
             capability: "Read",
-            patterns: &*RE_READ,
+            flag: CAP_READ,
         },
         CapabilityCheck {
             rule_id: "ALLOWED_TOOLS_WRITE_VIOLATION",
             severity: IssueSeverity::Medium,
             capability: "Write",
-            patterns: &*RE_WRITE,
+            flag: CAP_WRITE,
         },
         CapabilityCheck {
             rule_id: "ALLOWED_TOOLS_BASH_VIOLATION",
             severity: IssueSeverity::High,
             capability: "Bash",
-            patterns: &*RE_BASH,
+            flag: CAP_BASH,
         },
         CapabilityCheck {
             rule_id: "ALLOWED_TOOLS_GREP_VIOLATION",
             severity: IssueSeverity::Low,
             capability: "Grep",
-            patterns: &*RE_GREP,
+            flag: CAP_GREP,
         },
         CapabilityCheck {
             rule_id: "ALLOWED_TOOLS_GLOB_VIOLATION",
             severity: IssueSeverity::Low,
             capability: "Glob",
-            patterns: &*RE_GLOB,
+            flag: CAP_GLOB,
         },
-        // Network 始终检查（不查看 allowed_tools）
         CapabilityCheck {
             rule_id: "ALLOWED_TOOLS_NETWORK_USAGE",
             severity: IssueSeverity::Medium,
             capability: "Network",
-            patterns: &*RE_NETWORK,
+            flag: CAP_NETWORK,
         },
     ];
 
     for check in &checks {
-        // Network 始终检查，其他能力跳过已声明的
-        if check.capability != "Network" && has_tool(allowed_tools, check.capability) {
+        if check.flag != CAP_NETWORK && has_tool(allowed_tools, check.capability) {
             continue;
         }
 
-        for (file_path, content) in &script_contents {
-            let matched = if check.capability == "Network" {
-                uses_network_excluding_localhost(content)
+        for script in scripts {
+            let matched = if check.flag == CAP_NETWORK {
+                script.uses_external_network
             } else {
-                matches_any(content, check.patterns)
+                (script.cap_mask & check.flag) != 0
             };
             if matched {
                 findings.push(make_finding(
@@ -354,9 +377,9 @@ fn check_allowed_tools(ctx: &SkillContext) -> Vec<Finding> {
                     check.severity,
                     format!(
                         "Code uses {} capability in '{}' but it is not declared in allowed-tools",
-                        check.capability, file_path
+                        check.capability, script.file_path
                     ),
-                    Some(file_path.clone()),
+                    Some(script.file_path.clone()),
                     None,
                 ));
             }
@@ -367,7 +390,19 @@ fn check_allowed_tools(ctx: &SkillContext) -> Vec<Finding> {
 }
 
 /// 检查 manifest 元数据与代码行为的一致性
+#[cfg(test)]
 fn check_manifest_consistency(ctx: &SkillContext) -> Vec<Finding> {
+    if ctx.manifest.is_none() {
+        return Vec::new();
+    }
+    let scripts = scan_script_capabilities(ctx);
+    check_manifest_consistency_with_scripts(ctx, &scripts)
+}
+
+fn check_manifest_consistency_with_scripts(
+    ctx: &SkillContext,
+    scripts: &[ScannedScript],
+) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     let manifest = match ctx.manifest.as_ref() {
@@ -375,12 +410,7 @@ fn check_manifest_consistency(ctx: &SkillContext) -> Vec<Finding> {
         None => return findings,
     };
 
-    let script_contents = read_script_contents(ctx);
-
-    // 检查代码是否使用网络
-    let code_uses_network = script_contents
-        .iter()
-        .any(|(_, content)| uses_network_excluding_localhost(content));
+    let code_uses_network = scripts.iter().any(|s| s.uses_external_network);
 
     if code_uses_network {
         // TOOL_ABUSE_UNDECLARED_NETWORK: 代码使用网络但 compatibility 不含 network/internet

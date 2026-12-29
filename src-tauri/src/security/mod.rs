@@ -1,5 +1,4 @@
 pub mod analyzability;
-pub mod asset_checks;
 pub mod consistency_checker;
 pub mod cross_skill;
 pub mod file_magic;
@@ -20,6 +19,10 @@ pub use scanner::{
     calculate_checksum, count_kinds, count_scan_files, scan_directory, scan_file,
     score_from_issues, ScanOptions,
 };
+
+pub fn builtin_rule_pack_hash() -> &'static str {
+    rules::get_builtin_rule_index().rule_pack_hash.as_str()
+}
 
 /// 常见大目录（依赖/构建产物/VCS 缓存），默认不深入扫描。
 ///

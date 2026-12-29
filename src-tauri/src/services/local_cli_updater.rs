@@ -3,14 +3,25 @@ use crate::services::Database;
 use anyhow::Result;
 use chrono::Utc;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const CACHE_TTL_SECS: i64 = 3600;
-const UPDATE_CHECK_CONCURRENCY: usize = 8;
+const UPDATE_CHECK_CONCURRENCY: usize = 12;
 const CLAUDE_RELEASES_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
+
+/// 全局共享连接池客户端，避免每次更新检查重复 TLS 握手与分配客户端
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .user_agent("agent-skills-guard/1.0")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 fn supports_read_only_update_check(tool: &LocalCliTool) -> bool {
     tool.manager != PackageManager::Unknown
@@ -141,13 +152,35 @@ impl LocalCliUpdater {
         Self { db }
     }
 
-    pub async fn check_updates(&self, tools: &mut Vec<LocalCliTool>) -> Result<()> {
+    pub async fn check_updates(&self, tools: &mut [LocalCliTool]) -> Result<()> {
         let semaphore = Arc::new(Semaphore::new(UPDATE_CHECK_CONCURRENCY));
         let mut tasks = Vec::new();
         let mut eligible = 0usize;
         let mut succeeded = 0usize;
         let mut failures = Vec::new();
 
+        let needs_scoop_batch = tools.iter().any(|t| {
+            t.manager == PackageManager::Scoop
+                && supports_read_only_update_check(t)
+                && !is_cache_fresh(t.last_checked.as_deref())
+        });
+        let needs_choco_batch = tools.iter().any(|t| {
+            t.manager == PackageManager::Choco
+                && supports_read_only_update_check(t)
+                && !is_cache_fresh(t.last_checked.as_deref())
+        });
+        let scoop_batch = if needs_scoop_batch {
+            Arc::new(fetch_scoop_batch_versions().await)
+        } else {
+            Arc::new(HashMap::new())
+        };
+        let choco_batch = if needs_choco_batch {
+            Arc::new(fetch_choco_batch_versions().await)
+        } else {
+            Arc::new(HashMap::new())
+        };
+
+        let mut pending_upserts = Vec::new();
         for tool in tools.iter_mut() {
             tool.update_check_error = None;
             if !supports_read_only_update_check(tool) {
@@ -159,17 +192,21 @@ impl LocalCliUpdater {
                     tool.current_version.as_deref(),
                     tool.latest_version.as_deref(),
                 );
-                let _ = self.db.upsert_local_cli_tool(
-                    &tool.id,
-                    &tool.detected_path,
-                    tool.manager.as_str(),
-                    tool.current_version.as_deref(),
-                    tool.latest_version.as_deref(),
-                    tool.update_available,
-                    tool.last_checked.as_deref(),
-                    tool.package_name.as_deref(),
-                    tool.description.as_deref(),
-                );
+                pending_upserts.push(crate::services::database::LocalCliToolRow {
+                    id: tool.id.clone(),
+                    detected_path: tool.detected_path.clone(),
+                    manager: tool.manager.as_str().to_string(),
+                    current_version: tool.current_version.clone(),
+                    latest_version: tool.latest_version.clone(),
+                    update_available: tool.update_available,
+                    last_checked: tool.last_checked.clone(),
+                    update_status: tool.update_status.clone(),
+                    update_log: tool.update_log.clone(),
+                    package_name: tool.package_name.clone(),
+                    description: tool.description.clone(),
+                    binary_mtime: None,
+                    binary_size: None,
+                });
                 succeeded += 1;
                 continue;
             }
@@ -179,9 +216,12 @@ impl LocalCliUpdater {
             let semaphore = Arc::clone(&semaphore);
             let task_tool = tool.clone();
             let detected_path = tool.detected_path.clone();
+            let scoop_batch = Arc::clone(&scoop_batch);
+            let choco_batch = Arc::clone(&choco_batch);
             tasks.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire_owned().await.ok();
-                let result = fetch_latest_for_tool(&task_tool, &pkg_name).await;
+                let result =
+                    fetch_latest_for_tool(&task_tool, &pkg_name, &scoop_batch, &choco_batch).await;
                 (detected_path, task_tool.id, result)
             }));
         }
@@ -198,17 +238,21 @@ impl LocalCliUpdater {
                         is_outdated(tool.current_version.as_deref(), Some(&latest));
                     tool.latest_version = Some(latest.clone());
                     tool.last_checked = Some(Utc::now().to_rfc3339());
-                    let _ = self.db.upsert_local_cli_tool(
-                        &tool.id,
-                        &tool.detected_path,
-                        tool.manager.as_str(),
-                        tool.current_version.as_deref(),
-                        Some(&latest),
-                        tool.update_available,
-                        tool.last_checked.as_deref(),
-                        tool.package_name.as_deref(),
-                        tool.description.as_deref(),
-                    );
+                    pending_upserts.push(crate::services::database::LocalCliToolRow {
+                        id: tool.id.clone(),
+                        detected_path: tool.detected_path.clone(),
+                        manager: tool.manager.as_str().to_string(),
+                        current_version: tool.current_version.clone(),
+                        latest_version: Some(latest),
+                        update_available: tool.update_available,
+                        last_checked: tool.last_checked.clone(),
+                        update_status: tool.update_status.clone(),
+                        update_log: tool.update_log.clone(),
+                        package_name: tool.package_name.clone(),
+                        description: tool.description.clone(),
+                        binary_mtime: None,
+                        binary_size: None,
+                    });
                     succeeded += 1;
                 }
                 Err(e) => {
@@ -218,6 +262,9 @@ impl LocalCliUpdater {
                     log::warn!("检查 {} 更新失败: {}", id, message);
                 }
             }
+        }
+        if let Err(e) = self.db.upsert_local_cli_tools_batch(&pending_upserts) {
+            log::warn!("批量写入 local_cli_tools 更新检查结果失败: {}", e);
         }
         if eligible > 0 && succeeded == 0 {
             anyhow::bail!(
@@ -230,17 +277,32 @@ impl LocalCliUpdater {
     }
 }
 
-async fn fetch_latest_for_tool(tool: &LocalCliTool, pkg_name: &str) -> Result<String> {
+async fn fetch_latest_for_tool(
+    tool: &LocalCliTool,
+    pkg_name: &str,
+    scoop_batch: &HashMap<String, String>,
+    choco_batch: &HashMap<String, String>,
+) -> Result<String> {
     if !super::package_name::valid_package_name(&tool.manager, pkg_name) {
         anyhow::bail!("INVALID_PACKAGE_NAME: 不支持的包名");
     }
     match tool.manager {
-        PackageManager::Npm => fetch_node_latest_with_manager(tool, "npm", pkg_name).await,
-        PackageManager::Pnpm => fetch_node_latest_with_manager(tool, "pnpm", pkg_name).await,
-        PackageManager::Pip => fetch_pip_latest_with_manager(tool, pkg_name).await,
-        PackageManager::Brew => fetch_brew_latest_with_manager(tool, pkg_name).await,
-        PackageManager::Scoop => fetch_scoop_latest_with_manager(tool, pkg_name).await,
-        PackageManager::Choco => fetch_choco_latest_with_manager(tool, pkg_name).await,
+        PackageManager::Npm => fetch_node_latest_fast(tool, "npm", pkg_name).await,
+        PackageManager::Pnpm => fetch_node_latest_fast(tool, "pnpm", pkg_name).await,
+        PackageManager::Pip => fetch_pip_latest_fast(tool, pkg_name).await,
+        PackageManager::Brew => fetch_brew_latest_fast(tool, pkg_name).await,
+        PackageManager::Scoop => {
+            if let Some(v) = scoop_batch.get(&pkg_name.to_ascii_lowercase()) {
+                return Ok(v.clone());
+            }
+            fetch_scoop_latest_with_manager(tool, pkg_name).await
+        }
+        PackageManager::Choco => {
+            if let Some(v) = choco_batch.get(&pkg_name.to_ascii_lowercase()) {
+                return Ok(v.clone());
+            }
+            fetch_choco_latest_with_manager(tool, pkg_name).await
+        }
         PackageManager::Native if tool.id == "grok" => fetch_grok_latest(tool).await,
         PackageManager::Native if tool.id == "claude" => fetch_claude_latest().await,
         PackageManager::Native => {
@@ -248,6 +310,292 @@ async fn fetch_latest_for_tool(tool: &LocalCliTool, pkg_name: &str) -> Result<St
         }
         PackageManager::Unknown => anyhow::bail!("unknown package manager"),
     }
+}
+
+fn parse_npmrc_public_registry_text(content: &str) -> Result<Option<String>, ()> {
+    let mut registry = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("_authtoken")
+            || lower.contains("_auth=")
+            || lower.contains("_password")
+            || lower.contains("username=")
+            || lower.contains("always-auth")
+            || line.starts_with('@')
+        {
+            return Err(());
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("registry") {
+                let val = v.trim().trim_matches('"').trim_end_matches('/');
+                if !val.is_empty() {
+                    registry = Some(val.to_string());
+                }
+            }
+        }
+    }
+    Ok(registry)
+}
+
+fn npm_registry_env_override(manager: &str) -> Option<String> {
+    let keys: &[&str] = if manager == "pnpm" {
+        &[
+            "PNPM_CONFIG_REGISTRY",
+            "pnpm_config_registry",
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_registry",
+        ]
+    } else {
+        &["NPM_CONFIG_REGISTRY", "npm_config_registry"]
+    };
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 读取用户 `.npmrc` / pnpm rc 与环境变量：存在鉴权配置、scoped registry 或非 HTTPS URL 时返回 `None` 回退 CLI。
+fn read_npmrc_public_registry(manager: &str) -> Option<String> {
+    let mut registry = "https://registry.npmjs.org".to_string();
+    let mut rc_paths = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        rc_paths.push(home.join(".npmrc"));
+        if manager == "pnpm" {
+            rc_paths.push(home.join(".config").join("pnpm").join("rc"));
+        }
+    }
+    if manager == "pnpm" {
+        if let Some(local_data) = dirs::data_local_dir() {
+            rc_paths.push(local_data.join("pnpm").join("config").join("rc"));
+        }
+        if let Some(config_dir) = dirs::config_dir() {
+            rc_paths.push(config_dir.join("pnpm").join("rc"));
+        }
+    }
+    for path in rc_paths {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            match parse_npmrc_public_registry_text(&content) {
+                Ok(Some(reg)) => registry = reg,
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+    }
+    if let Some(env_reg) = npm_registry_env_override(manager) {
+        registry = env_reg;
+    }
+    registry.starts_with("https://").then_some(registry)
+}
+
+fn has_custom_pip_index() -> bool {
+    for key in ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_CONFIG_FILE"] {
+        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+    }
+    let mut pip_configs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        pip_configs.push(home.join(".pip").join("pip.conf"));
+        pip_configs.push(home.join(".config").join("pip").join("pip.conf"));
+        pip_configs.push(home.join("pip").join("pip.ini"));
+    }
+    if let Some(config_dir) = dirs::config_dir() {
+        pip_configs.push(config_dir.join("pip").join("pip.ini"));
+    }
+    for path in pip_configs {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let lower = content.to_ascii_lowercase();
+            if lower.contains("index-url") || lower.contains("extra-index-url") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_brew_core_formula(tool: &LocalCliTool, pkg_name: &str) -> bool {
+    if pkg_name.contains('/') {
+        return false;
+    }
+    let Ok(target) = std::fs::read_link(&tool.detected_path) else {
+        return false;
+    };
+    let target_str = target.to_string_lossy().replace('\\', "/");
+    let Some(pos) = target_str.find("Cellar/") else {
+        return false;
+    };
+    let prefix = &target_str[..pos];
+    let mut segs = target_str[pos + "Cellar/".len()..].split('/');
+    let (Some(formula), Some(version)) = (segs.next(), segs.next()) else {
+        return false;
+    };
+    let receipt_path = Path::new(prefix)
+        .join("Cellar")
+        .join(formula)
+        .join(version)
+        .join("INSTALL_RECEIPT.json");
+    let Ok(raw) = std::fs::read_to_string(receipt_path) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    json["source"]["tap"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("homebrew/core"))
+}
+
+async fn fetch_node_latest_fast(
+    tool: &LocalCliTool,
+    manager: &str,
+    pkg_name: &str,
+) -> Result<String> {
+    if let Some(registry) = read_npmrc_public_registry(manager) {
+        let encoded = pkg_name.replace('/', "%2F");
+        if pkg_name.starts_with('@') {
+            // npm registry 不支持 scoped 包的 `/latest` 子路径，改用精简 packument 头读取 dist-tags.latest
+            let url = format!("{registry}/{encoded}");
+            if let Ok(resp) = HTTP_CLIENT
+                .get(&url)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/vnd.npm.install-v1+json",
+                )
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        if let Some(version) = body["dist-tags"]["latest"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                        {
+                            return Ok(version.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            let url = format!("{registry}/{encoded}/latest");
+            if let Ok(resp) = HTTP_CLIENT.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        if let Some(version) = body["version"].as_str().filter(|v| !v.is_empty()) {
+                            return Ok(version.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fetch_node_latest_with_manager(tool, manager, pkg_name).await
+}
+
+async fn fetch_pip_latest_fast(tool: &LocalCliTool, pkg_name: &str) -> Result<String> {
+    if !has_custom_pip_index() {
+        let url = format!("https://pypi.org/pypi/{pkg_name}/json");
+        if let Ok(resp) = HTTP_CLIENT.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    if let Some(version) =
+                        body["info"]["version"].as_str().filter(|v| !v.is_empty())
+                    {
+                        return Ok(version.to_string());
+                    }
+                }
+            }
+        }
+    }
+    fetch_pip_latest_with_manager(tool, pkg_name).await
+}
+
+async fn fetch_brew_latest_fast(tool: &LocalCliTool, pkg_name: &str) -> Result<String> {
+    if is_brew_core_formula(tool, pkg_name) {
+        let url = format!("https://formulae.brew.sh/api/formula/{pkg_name}.json");
+        if let Ok(resp) = HTTP_CLIENT.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(formula) = resp.json::<serde_json::Value>().await {
+                    if let Some(stable) = formula["versions"]["stable"].as_str() {
+                        let revision = formula["revision"].as_u64().unwrap_or(0);
+                        return Ok(if revision > 0 {
+                            format!("{stable}_{revision}")
+                        } else {
+                            stable.to_string()
+                        });
+                    }
+                }
+            }
+        }
+    }
+    fetch_brew_latest_with_manager(tool, pkg_name).await
+}
+
+async fn fetch_scoop_batch_versions() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(output) =
+        run_command_output(Path::new("scoop"), &["status"], Duration::from_secs(20)).await
+    else {
+        return map;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut in_table = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("----") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 3 && parse_version_key(&normalize_version(cols[2])).is_some() {
+            map.insert(cols[0].to_ascii_lowercase(), cols[2].to_string());
+        }
+    }
+    map
+}
+
+async fn fetch_choco_batch_versions() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(output) = super::process::run_command_timeout(
+        Path::new("choco"),
+        &["outdated", "-r"],
+        &[],
+        Duration::from_secs(20),
+        super::process::DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    .await
+    else {
+        return map;
+    };
+    // Chocolatey 增强退出码模式下：0 = 无过期包，2 = 存在过期包
+    if !matches!(output.status.code(), Some(0 | 2)) {
+        return map;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.trim().split('|').collect();
+        if cols.len() >= 3
+            && !cols[0].is_empty()
+            && parse_version_key(&normalize_version(cols[2])).is_some()
+        {
+            map.insert(cols[0].to_ascii_lowercase(), cols[2].to_string());
+        }
+    }
+    map
 }
 
 async fn fetch_pip_latest_with_manager(tool: &LocalCliTool, pkg_name: &str) -> Result<String> {
@@ -429,11 +777,7 @@ async fn fetch_grok_latest(tool: &LocalCliTool) -> Result<String> {
 
 async fn fetch_claude_latest() -> Result<String> {
     let channel = claude_update_channel(dirs::home_dir().as_deref());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("agent-skills-guard/1.0")
-        .build()?;
-    let response = client
+    let response = HTTP_CLIENT
         .get(format!("{CLAUDE_RELEASES_BASE_URL}/{channel}"))
         .send()
         .await?;
@@ -491,33 +835,14 @@ async fn run_command_output(
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let extension = executable
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut command = if cfg!(windows) && matches!(extension.as_str(), "cmd" | "bat") {
-        super::windows_command::validate_cmd_argument(&executable.to_string_lossy())?;
-        for arg in args {
-            super::windows_command::validate_cmd_argument(arg)?;
-        }
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.arg("/d").arg("/c").arg(executable).args(args);
-        command
-    } else {
-        let mut command = tokio::process::Command::new(executable);
-        command.args(args);
-        command
-    };
-    command.kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.as_std_mut().creation_flags(0x08000000);
-    }
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("command timed out after {}s", timeout.as_secs()))??;
+    let output = super::process::run_command_timeout(
+        executable,
+        args,
+        &[],
+        timeout,
+        super::process::DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    .await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let summary = stderr.lines().take(3).collect::<Vec<_>>().join(" ");
@@ -667,5 +992,17 @@ mod tests {
         updater.check_updates(&mut tools).await.unwrap();
 
         assert!(!tools[0].update_available);
+    }
+
+    #[test]
+    fn npmrc_parser_rejects_private_auth_and_non_https_registry() {
+        assert!(parse_npmrc_public_registry_text("_password=abc").is_err());
+        assert!(parse_npmrc_public_registry_text("always-auth=true").is_err());
+        assert!(parse_npmrc_public_registry_text("username=alice").is_err());
+        assert!(parse_npmrc_public_registry_text("@scope:registry=https://priv.example").is_err());
+        assert_eq!(
+            parse_npmrc_public_registry_text("registry=https://registry.npmmirror.com/"),
+            Ok(Some("https://registry.npmmirror.com".to_string()))
+        );
     }
 }

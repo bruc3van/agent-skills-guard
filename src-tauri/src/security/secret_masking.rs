@@ -1,5 +1,31 @@
 use lazy_regex::{lazy_regex, Lazy};
-use regex::Regex;
+use regex::{Regex, RegexSet};
+use std::sync::LazyLock;
+
+const AWS_KEY_PAT: &str = r"(AKIA|ASIA)[A-Z0-9]{16}";
+const GITHUB_TOKEN_PAT: &str = r"(gh[opusr]_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9_]{36,})";
+const PRIVATE_KEY_PAT: &str = r"-----BEGIN\s+(?:RSA|OPENSSH|EC|DSA)?\s*PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA|OPENSSH|EC|DSA)?\s*PRIVATE KEY-----";
+const JWT_PAT: &str = r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}";
+const DB_CONN_PAT: &str = r#"(mongodb|mysql|postgresql|postgres)://[^\s"'\\]{10,}"#;
+const GENERIC_TOKEN_PAT: &str = r#"(?:secret|token|key)\s*[=:]\s*["']([a-zA-Z0-9_-]{16,})["']"#;
+const STRIPE_LIVE_KEY_PAT: &str = r"sk_live_[a-zA-Z0-9]{24,}";
+const STRIPE_TEST_KEY_PAT: &str = r"pk_test_[a-zA-Z0-9]{24,}";
+const OPENAI_KEY_PAT: &str = r"sk-[a-zA-Z0-9]{20,}T3BlbkFJ[a-zA-Z0-9]{20,}";
+
+static SECRET_PREFILTER: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        AWS_KEY_PAT,
+        GITHUB_TOKEN_PAT,
+        PRIVATE_KEY_PAT,
+        JWT_PAT,
+        DB_CONN_PAT,
+        GENERIC_TOKEN_PAT,
+        STRIPE_LIVE_KEY_PAT,
+        STRIPE_TEST_KEY_PAT,
+        OPENAI_KEY_PAT,
+    ])
+    .expect("valid secret masking regex set")
+});
 
 static AWS_KEY_RE: Lazy<Regex> = lazy_regex!(r"(AKIA|ASIA)[A-Z0-9]{16}");
 static GITHUB_TOKEN_RE: Lazy<Regex> =
@@ -13,18 +39,11 @@ static DB_CONN_RE: Lazy<Regex> =
     lazy_regex!(r#"(mongodb|mysql|postgresql|postgres)://[^\s"'\\]{10,}"#);
 static GENERIC_TOKEN_RE: Lazy<Regex> =
     lazy_regex!(r#"(?:secret|token|key)\s*[=:]\s*["']([a-zA-Z0-9_-]{16,})["']"#);
-
-// Stripe key patterns
 static STRIPE_LIVE_KEY_RE: Lazy<Regex> = lazy_regex!(r"sk_live_[a-zA-Z0-9]{24,}");
 static STRIPE_TEST_KEY_RE: Lazy<Regex> = lazy_regex!(r"pk_test_[a-zA-Z0-9]{24,}");
-
-// OpenAI key pattern
 static OPENAI_KEY_RE: Lazy<Regex> = lazy_regex!(r"sk-[a-zA-Z0-9]{20,}T3BlbkFJ[a-zA-Z0-9]{20,}");
 
 /// 保留前 `prefix_len` 与后 `suffix_len` 字节，中间用 `*` 填充。
-///
-/// 护栏：若输入短于 `prefix_len + suffix_len`（例如正则最小长度被改动），
-/// 整体替换为 `[REDACTED]`，避免字节切片越界 panic。
 fn mask_keep_ends(s: &str, prefix_len: usize, suffix_len: usize) -> String {
     if s.len() < prefix_len + suffix_len {
         return "[REDACTED]".to_string();
@@ -39,8 +58,6 @@ fn mask_keep_ends(s: &str, prefix_len: usize, suffix_len: usize) -> String {
 }
 
 /// 保留前 `prefix_len` 字节，其余替换为 `[REDACTED]`。
-///
-/// 护栏：若输入短于 `prefix_len`，整体替换为 `[REDACTED]`。
 fn mask_prefix_redacted(s: &str, prefix_len: usize) -> String {
     if s.len() < prefix_len {
         return "[REDACTED]".to_string();
@@ -48,65 +65,88 @@ fn mask_prefix_redacted(s: &str, prefix_len: usize) -> String {
     format!("{}[REDACTED]", &s[..prefix_len])
 }
 
-/// 对代码片段中的 secret 进行脱敏处理，返回新的 String。
+/// 对代码片段中的 secret 进行脱敏处理（SIMD RegexSet 预筛，仅对命中的模式执行替换）。
 pub fn mask_secrets(snippet: &str) -> String {
-    // 1. AWS Key: 保留前缀 + 后 4 位
-    let result = AWS_KEY_RE.replace_all(snippet, |caps: &regex::Captures| {
-        mask_keep_ends(&caps[0], 4, 4)
-    });
+    let matches = SECRET_PREFILTER.matches(snippet);
+    if !matches.matched_any() {
+        return snippet.to_string();
+    }
 
-    // 2. GitHub Token: 保留前 8 字符 + 后 4 位
-    let result = GITHUB_TOKEN_RE.replace_all(&result, |caps: &regex::Captures| {
-        mask_keep_ends(&caps[0], 8, 4)
-    });
-
-    // 3. 私钥: 替换为 [REDACTED]
-    let result = PRIVATE_KEY_RE.replace_all(&result, "[REDACTED]");
-
-    // 4. JWT Token: 保留前 10 字符 + [REDACTED]
-    let result = JWT_RE.replace_all(&result, |caps: &regex::Captures| {
-        mask_prefix_redacted(&caps[0], 10)
-    });
-
-    // 5. DB 连接串: 保留协议 + ://[REDACTED]
-    let result = DB_CONN_RE.replace_all(&result, |caps: &regex::Captures| {
-        let protocol = &caps[1];
-        format!("{}://[REDACTED]", protocol)
-    });
-
-    // 6. 通用 token: 保留前 4 字符
-    let result = GENERIC_TOKEN_RE.replace_all(&result, |caps: &regex::Captures| {
-        let full = caps.get(0).unwrap().as_str();
-        let secret_val = &caps[1];
-        let prefix = &secret_val[..4];
-        let masked = "*".repeat(secret_val.len() - 4);
-        let secret_start = caps.get(1).unwrap().start() - caps.get(0).unwrap().start();
-        let secret_end = secret_start + secret_val.len();
-        format!(
-            "{}{}{}{}",
-            &full[..secret_start],
-            prefix,
-            masked,
-            &full[secret_end..]
-        )
-    });
-
-    // 7. Stripe live key: 保留前 8 字符 + 后 4 位
-    let result = STRIPE_LIVE_KEY_RE.replace_all(&result, |caps: &regex::Captures| {
-        mask_keep_ends(&caps[0], 8, 4)
-    });
-
-    // 8. Stripe test key: 保留前 8 字符 + 后 4 位
-    let result = STRIPE_TEST_KEY_RE.replace_all(&result, |caps: &regex::Captures| {
-        mask_keep_ends(&caps[0], 8, 4)
-    });
-
-    // 9. OpenAI key: 保留前 8 字符 + [REDACTED]
-    let result = OPENAI_KEY_RE.replace_all(&result, |caps: &regex::Captures| {
-        mask_prefix_redacted(&caps[0], 8)
-    });
-
-    result.into_owned()
+    let mut result = snippet.to_string();
+    if matches.matched(0) {
+        result = AWS_KEY_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_keep_ends(&caps[0], 4, 4)
+            })
+            .into_owned();
+    }
+    if matches.matched(1) {
+        result = GITHUB_TOKEN_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_keep_ends(&caps[0], 8, 4)
+            })
+            .into_owned();
+    }
+    if matches.matched(2) {
+        result = PRIVATE_KEY_RE
+            .replace_all(&result, "[REDACTED]")
+            .into_owned();
+    }
+    if matches.matched(3) {
+        result = JWT_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_prefix_redacted(&caps[0], 10)
+            })
+            .into_owned();
+    }
+    if matches.matched(4) {
+        result = DB_CONN_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                format!("{}://[REDACTED]", &caps[1])
+            })
+            .into_owned();
+    }
+    if matches.matched(5) {
+        result = GENERIC_TOKEN_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                let full = caps.get(0).unwrap().as_str();
+                let secret_val = &caps[1];
+                let prefix = &secret_val[..4];
+                let masked = "*".repeat(secret_val.len() - 4);
+                let secret_start = caps.get(1).unwrap().start() - caps.get(0).unwrap().start();
+                let secret_end = secret_start + secret_val.len();
+                format!(
+                    "{}{}{}{}",
+                    &full[..secret_start],
+                    prefix,
+                    masked,
+                    &full[secret_end..]
+                )
+            })
+            .into_owned();
+    }
+    if matches.matched(6) {
+        result = STRIPE_LIVE_KEY_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_keep_ends(&caps[0], 8, 4)
+            })
+            .into_owned();
+    }
+    if matches.matched(7) {
+        result = STRIPE_TEST_KEY_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_keep_ends(&caps[0], 8, 4)
+            })
+            .into_owned();
+    }
+    if matches.matched(8) {
+        result = OPENAI_KEY_RE
+            .replace_all(&result, |caps: &regex::Captures| {
+                mask_prefix_redacted(&caps[0], 8)
+            })
+            .into_owned();
+    }
+    result
 }
 
 #[cfg(test)]

@@ -8,7 +8,6 @@
     "dialog:default",
     "process:default",
     "updater:default",
-    "store:default",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",

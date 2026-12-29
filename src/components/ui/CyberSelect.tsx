@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { ChevronDown, Check } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 export interface CyberSelectOption {
   value: string;
@@ -18,9 +19,11 @@ export function CyberSelect({
   value,
   onChange,
   options,
-  placeholder = "选择选项",
+  placeholder,
   className = "",
 }: CyberSelectProps) {
+  const { t } = useTranslation();
+  const resolvedPlaceholder = placeholder ?? t("common.selectOption");
   const [isOpen, setIsOpen] = useState(false);
   const selectRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -67,7 +70,7 @@ export function CyberSelect({
         className="w-full h-10 px-3 bg-card border border-border rounded-lg text-sm flex items-center justify-between gap-2 hover:bg-muted/50 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
       >
         <span className="flex-1 text-left text-sm truncate">
-          {selectedOption ? selectedOption.label : placeholder}
+          {selectedOption ? selectedOption.label : resolvedPlaceholder}
         </span>
         <ChevronDown
           className={`w-4 h-4 text-muted-foreground transition-transform duration-200 ${

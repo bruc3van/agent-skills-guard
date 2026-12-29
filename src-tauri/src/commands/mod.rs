@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 use tauri::Manager;
 use tauri::State;
@@ -63,19 +64,83 @@ pub fn scan_thread_pool(parallelism: usize) -> Result<Arc<rayon::ThreadPool>, St
     Ok(pool)
 }
 
+pub struct KeyedMutex {
+    locks: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
+}
+
+impl KeyedMutex {
+    pub fn new() -> Self {
+        Self {
+            locks: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.len() > 64 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                map.insert(key.to_string(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        mutex.lock_owned().await
+    }
+}
+
+impl Default for KeyedMutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) fn repo_cache_lock_key(url: &str, fallback: &str) -> String {
+    Repository::from_github_url(url)
+        .map(|(owner, name)| {
+            format!(
+                "{}/{}",
+                owner.to_ascii_lowercase(),
+                name.to_ascii_lowercase()
+            )
+        })
+        .unwrap_or_else(|_| fallback.to_ascii_lowercase())
+}
+
+/// 严格全局锁序（防止死锁）：
+/// `repo_cache_rwlock -> repo_cache_locks -> skills_rwlock -> skill_op_locks -> plugins_rwlock -> plugin_op_locks -> local_cli_operation`
 pub struct AppState {
     pub db: Arc<Database>,
-    pub skill_manager: Arc<Mutex<SkillManager>>,
-    pub plugin_manager: Arc<Mutex<PluginManager>>,
+    pub skill_manager: Arc<SkillManager>,
+    pub plugin_manager: Arc<PluginManager>,
     pub github: Arc<GitHubService>,
-    pub cli_scan_cache: RwLock<Option<CliScanCache>>,
+    pub cli_scan_cache: Arc<RwLock<Option<CliScanCache>>>,
     /// Serializes scans, update checks, installs, and uninstalls for local CLI tools.
-    pub local_cli_operation: Mutex<()>,
+    pub local_cli_operation: Arc<Mutex<()>>,
+    /// 单调递增世代号：防止冷启动 SWR 后台扫描覆盖其后的 reset/rescan/update/uninstall 结果。
+    pub local_cli_generation: Arc<AtomicU64>,
+    /// 协调仓库缓存目录的并发读写：单仓扫描/清理/安装持读锁 + 分片锁，全量清缓存/重置持写锁。
+    pub repo_cache_rwlock: Arc<tokio::sync::RwLock<()>>,
+    pub repo_cache_locks: Arc<KeyedMutex>,
+    /// 协调单技能操作（读锁 + `skill_op_locks`）与全表批量写操作（写锁：仓扫/本地扫描/迁移/重置）。
+    pub skills_rwlock: Arc<tokio::sync::RwLock<()>>,
+    pub skill_op_locks: KeyedMutex,
+    /// 协调单插件操作（读锁 + `plugin_op_locks`）与全表插件同步/重置（写锁）。
+    pub plugins_rwlock: Arc<tokio::sync::RwLock<()>>,
+    pub plugin_op_locks: KeyedMutex,
 }
 
 pub struct CliScanCache {
     pub tools: Vec<crate::models::LocalCliTool>,
     pub scanned_at: Instant,
+    pub is_stale_snapshot: bool,
 }
 
 fn skill_source_key(skill: &Skill) -> (String, String) {
@@ -184,9 +249,20 @@ pub async fn get_repositories(state: State<'_, AppState>) -> Result<Vec<Reposito
 /// 删除仓库（同时删除未安装的技能和清理缓存）
 #[tauri::command]
 pub async fn delete_repository(state: State<'_, AppState>, repo_id: String) -> Result<(), String> {
-    let _skills = state.skill_manager.lock().await;
-    let _plugins = state.plugin_manager.lock().await;
-    // 1. 获取仓库信息
+    let initial_repo = state
+        .db
+        .get_repository(&repo_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "[REPOSITORY_NOT_FOUND] 仓库不存在".to_string())?;
+    let lock_key = repo_cache_lock_key(&initial_repo.url, &repo_id);
+
+    // 统一锁序：repo_cache_rwlock -> repo_cache_locks -> skills_rwlock -> plugins_rwlock
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _skills_write_guard = state.skills_rwlock.write().await;
+    let _plugins_write_guard = state.plugins_rwlock.write().await;
+
+    // 拿锁后重读仓库记录，避免与并发扫描/清理缓存形成 TOCTOU
     let repo = state
         .db
         .get_repository(&repo_id)
@@ -253,21 +329,24 @@ pub async fn delete_repository(state: State<'_, AppState>, repo_id: String) -> R
         deleted_plugins_count
     );
 
-    // 3. 清理缓存目录（失败不中断）
+    // 3. 清理缓存目录（卸荷至 blocking 线程，失败不中断）
     if let Some(cache_path_str) = cache_path {
         let cache_path_buf = std::path::PathBuf::from(&cache_path_str);
-        if cache_path_buf.exists() {
-            match std::fs::remove_dir_all(&cache_path_buf) {
-                Ok(_) => log::info!("成功删除缓存目录: {:?}", cache_path_buf),
-                Err(e) => log::warn!(
-                    "删除缓存目录失败，但不影响仓库删除: {:?}, 错误: {}",
-                    cache_path_buf,
-                    e
-                ),
+        let _ = tokio::task::spawn_blocking(move || {
+            if cache_path_buf.exists() {
+                match std::fs::remove_dir_all(&cache_path_buf) {
+                    Ok(_) => log::info!("成功删除缓存目录: {:?}", cache_path_buf),
+                    Err(e) => log::warn!(
+                        "删除缓存目录失败，但不影响仓库删除: {:?}, 错误: {}",
+                        cache_path_buf,
+                        e
+                    ),
+                }
+            } else {
+                log::info!("缓存目录不存在，跳过清理: {:?}", cache_path_buf);
             }
-        } else {
-            log::info!("缓存目录不存在，跳过清理: {:?}", cache_path_buf);
-        }
+        })
+        .await;
     }
 
     // 4. 删除仓库记录
@@ -280,37 +359,52 @@ pub async fn delete_repository(state: State<'_, AppState>, repo_id: String) -> R
     Ok(())
 }
 
-/// 扫描仓库中的 skills
-#[tauri::command]
-pub async fn scan_repository(
-    state: State<'_, AppState>,
+/// 扫描仓库核心逻辑（可由单仓 IPC 与并发自动扫描共用）
+async fn scan_repository_inner(
+    db: Arc<Database>,
+    github: Arc<GitHubService>,
+    repo_cache_rwlock: Arc<tokio::sync::RwLock<()>>,
+    repo_cache_locks: Arc<KeyedMutex>,
+    skills_rwlock: Arc<tokio::sync::RwLock<()>>,
+    plugins_rwlock: Arc<tokio::sync::RwLock<()>>,
     repo_id: String,
 ) -> Result<Vec<Skill>, String> {
+    use crate::services::github::ArchiveDownloadOutcome;
     use chrono::Utc;
 
-    // 获取仓库信息
-    let repo = state
-        .db
+    let repo = db
         .get_repository(&repo_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "[REPOSITORY_NOT_FOUND] 仓库不存在".to_string())?;
 
     let (owner, repo_name) = Repository::from_github_url(&repo.url).map_err(|e| e.to_string())?;
+    let lock_key = repo_cache_lock_key(&repo.url, &repo_id);
+    let _cache_read_guard = repo_cache_rwlock.read().await;
+    let _repo_cache_guard = repo_cache_locks.lock(&lock_key).await;
 
-    // 确定缓存基础目录
+    // 拿锁后重读仓库记录，避免并发 clear_repository_cache / scan_repository 导致缓存快照过期
+    let repo = db
+        .get_repository(&repo_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "[REPOSITORY_NOT_FOUND] 仓库不存在".to_string())?;
+    let (cached_branch, cached_etag) = db
+        .get_repository_http_meta(&repo_id)
+        .unwrap_or((None, None));
+
     let cache_base_dir = dirs::cache_dir()
         .ok_or("[CACHE_DIR_UNAVAILABLE] 无法获取缓存目录".to_string())?
         .join("agent-skills-guard")
         .join("repositories");
 
-    let cache_path_for_scan = if let Some(cache_path) = &repo.cache_path {
-        // 使用缓存扫描(0次API请求)
+    let mut need_download = true;
+    let mut existing_cache_dir = None;
+
+    if let Some(cache_path) = &repo.cache_path {
         let cache_path_buf = std::path::PathBuf::from(cache_path);
         if cache_path_buf.exists() && cache_path_buf.is_dir() {
-            // 检查远端是否有新提交（1次API调用）
+            existing_cache_dir = Some(cache_path_buf);
             let cached_sha = repo.cached_commit_sha.as_deref();
-            let sha_matches = match state
-                .github
+            let sha_matches = match github
                 .get_repository_default_branch_sha(&owner, &repo_name)
                 .await
             {
@@ -335,95 +429,90 @@ pub async fn scan_repository(
                 }
                 Ok(None) => {
                     log::warn!("无法获取远端 SHA，使用缓存: {}", repo.name);
-                    true // API 未返回有效结果时回退使用缓存
+                    true
                 }
                 Err(e) => {
                     log::warn!("检查远端 SHA 失败: {}，使用缓存", e);
                     true
                 }
             };
-
             if sha_matches {
-                cache_path_buf
-            } else {
-                // SHA 不匹配：重新下载
-                let (extract_dir, commit_sha) = state
-                    .github
-                    .download_repository_archive(&owner, &repo_name, &cache_base_dir)
-                    .await
-                    .map_err(|e| format!("下载仓库压缩包失败: {}", e))?;
+                need_download = false;
+            }
+        } else {
+            log::warn!("缓存路径不存在，重新下载: {:?}", cache_path_buf);
+        }
+    } else {
+        log::info!("首次扫描，下载仓库压缩包: {}", repo.name);
+    }
 
-                state
-                    .db
-                    .update_repository_cache(
+    let cache_path_for_scan = if !need_download {
+        existing_cache_dir.expect("existing_cache_dir must exist when !need_download")
+    } else {
+        match github
+            .download_repository_archive_conditional(
+                &owner,
+                &repo_name,
+                &cache_base_dir,
+                cached_branch.as_deref(),
+                cached_etag.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("下载仓库压缩包失败: {}", e))?
+        {
+            ArchiveDownloadOutcome::NotModified {
+                extract_dir,
+                branch,
+            } => {
+                if repo.cache_path.is_none() || repo.cached_commit_sha.is_none() {
+                    let sha = github.extract_commit_sha_from_cache(&extract_dir).ok();
+                    let _ = db.update_repository_cache(
                         &repo_id,
                         &extract_dir.to_string_lossy(),
                         Utc::now(),
-                        Some(&commit_sha),
-                    )
-                    .map_err(|e| e.to_string())?;
-
+                        sha.as_deref(),
+                    );
+                }
+                let _ =
+                    db.update_repository_http_meta(&repo_id, Some(&branch), cached_etag.as_deref());
                 extract_dir
             }
-        } else {
-            // 缓存路径不存在，重新下载
-            log::warn!("缓存路径不存在，重新下载: {:?}", cache_path_buf);
-            let (extract_dir, commit_sha) = state
-                .github
-                .download_repository_archive(&owner, &repo_name, &cache_base_dir)
-                .await
-                .map_err(|e| format!("下载仓库压缩包失败: {}", e))?;
-
-            // 更新数据库缓存信息
-            state
-                .db
-                .update_repository_cache(
+            ArchiveDownloadOutcome::Downloaded {
+                extract_dir,
+                commit_sha,
+                branch,
+                etag,
+            } => {
+                db.update_repository_cache(
                     &repo_id,
                     &extract_dir.to_string_lossy(),
                     Utc::now(),
                     Some(&commit_sha),
                 )
                 .map_err(|e| e.to_string())?;
-
-            extract_dir
+                let _ = db.update_repository_http_meta(&repo_id, Some(&branch), etag.as_deref());
+                extract_dir
+            }
         }
-    } else {
-        // 首次扫描: 下载压缩包并缓存(1次API请求)
-        log::info!("首次扫描，下载仓库压缩包: {}", repo.name);
-
-        let (extract_dir, commit_sha) = state
-            .github
-            .download_repository_archive(&owner, &repo_name, &cache_base_dir)
-            .await
-            .map_err(|e| format!("下载仓库压缩包失败: {}", e))?;
-
-        // 更新数据库缓存信息
-        state
-            .db
-            .update_repository_cache(
-                &repo_id,
-                &extract_dir.to_string_lossy(),
-                Utc::now(),
-                Some(&commit_sha),
-            )
-            .map_err(|e| e.to_string())?;
-
-        extract_dir
     };
 
-    let skills = state
-        .github
-        .scan_cached_repository(&cache_path_for_scan, &repo.url, repo.scan_subdirs)
-        .map_err(|e| format!("扫描缓存失败: {}", e))?;
+    // 扫描缓存目录涉及大量文件遍历与 YAML 解析，卸荷到 blocking 线程池
+    let github_scan = Arc::clone(&github);
+    let scan_url = repo.url.clone();
+    let scan_subdirs = repo.scan_subdirs;
+    let skills = tokio::task::spawn_blocking(move || {
+        github_scan.scan_cached_repository(&cache_path_for_scan, &scan_url, scan_subdirs)
+    })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
+    .map_err(|e| format!("扫描缓存失败: {}", e))?;
 
-    let _manager_guard = state.skill_manager.lock().await;
-    let existing_repo_skills: Vec<Skill> = state
-        .db
-        .get_skills()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|skill| skill.repository_url == repo.url)
-        .collect();
+    // 写库阶段持有 skills_rwlock / plugins_rwlock 写锁，避免与单技能安装/卸载/同步并发造成整行覆盖
+    let _skills_write_guard = skills_rwlock.write().await;
+    let _plugins_write_guard = plugins_rwlock.write().await;
+    let existing_repo_skills: Vec<Skill> = db
+        .get_skills_by_repository_url(&repo.url)
+        .map_err(|e| e.to_string())?;
     let existing_by_source = index_existing_skills_by_source(&existing_repo_skills);
     let merged_skills: Vec<Skill> = skills
         .into_iter()
@@ -441,12 +530,9 @@ pub async fn scan_repository(
         })
         .collect();
 
-    // 在单个事务中保存所有新/更新 skill 并删除过期记录，避免中途崩溃导致 DB 不一致
     let stale_skill_ids =
         collect_stale_uninstalled_skill_ids(&existing_repo_skills, &merged_skills);
-    state
-        .db
-        .save_skills_and_delete_stale(&merged_skills, &stale_skill_ids)
+    db.save_skills_and_delete_stale(&merged_skills, &stale_skill_ids)
         .map_err(|e| e.to_string())?;
     if !stale_skill_ids.is_empty() {
         log::info!(
@@ -456,8 +542,7 @@ pub async fn scan_repository(
         );
     }
 
-    let deleted_plugins_count = state
-        .db
+    let deleted_plugins_count = db
         .delete_uninstalled_plugins_by_repository_url(&repo.url)
         .map_err(|e| e.to_string())?;
     if deleted_plugins_count > 0 {
@@ -468,12 +553,28 @@ pub async fn scan_repository(
         );
     }
 
-    state
-        .db
-        .set_repository_last_scanned(&repo_id, Utc::now())
+    db.set_repository_last_scanned(&repo_id, Utc::now())
         .map_err(|e| e.to_string())?;
 
     Ok(merged_skills)
+}
+
+/// 扫描仓库中的 skills
+#[tauri::command]
+pub async fn scan_repository(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<Vec<Skill>, String> {
+    scan_repository_inner(
+        Arc::clone(&state.db),
+        Arc::clone(&state.github),
+        Arc::clone(&state.repo_cache_rwlock),
+        Arc::clone(&state.repo_cache_locks),
+        Arc::clone(&state.skills_rwlock),
+        Arc::clone(&state.plugins_rwlock),
+        repo_id,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -718,31 +819,19 @@ fn allow_partial_scan_or_default(allow_partial_scan: Option<bool>) -> bool {
     allow_partial_scan.unwrap_or(false)
 }
 
-/// 在阻塞线程池上执行一段需要持有 `SkillManager` 锁的同步工作。
-///
-/// `get_all_skills` / `get_installed_skills` / `scan_local_skills` /
-/// `refresh_skill_links` 都会遍历各工具的 skill 目录、比对软链并回写数据库，
-/// 属于同步重活。此前它们直接在 `async` 命令体里执行，会占满 tokio 工作线程，
-/// 导致启动期和刷新期其他 IPC 请求排队（界面「点什么都没反应」）。
+/// 在阻塞线程池上执行一段 SkillManager 同步工作（无需全局锁，由调用方按需持有分片锁）。
 async fn with_skill_manager_blocking<T, F>(state: &AppState, work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&SkillManager) -> Result<T, String> + Send + 'static,
 {
     let skill_manager = Arc::clone(&state.skill_manager);
-    tokio::task::spawn_blocking(move || {
-        let manager = skill_manager.blocking_lock();
-        work(&manager)
-    })
-    .await
-    .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
+    tokio::task::spawn_blocking(move || work(&skill_manager))
+        .await
+        .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
 }
 
 /// 在阻塞线程池上驱动同时包含异步下载和同步扫描的 SkillManager 操作。
-///
-/// 这些操作内部会调用 Rayon/文件系统扫描；若直接在 Tokio worker 上 await，
-/// future 恢复后会在该 worker 上执行同步重活。这里把整个 future 固定到 blocking
-/// 线程，并只借用 Tokio runtime 驱动其中真正的异步 I/O。
 async fn with_skill_manager_async_blocking<T, F>(state: &AppState, work: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -755,33 +844,32 @@ where
     let skill_manager = Arc::clone(&state.skill_manager);
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|e| format!("[RUNTIME_UNAVAILABLE] Tokio runtime unavailable: {e}"))?;
-    tokio::task::spawn_blocking(move || {
-        let manager = skill_manager.blocking_lock();
-        runtime.block_on(work(&manager))
-    })
-    .await
-    .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
+    tokio::task::spawn_blocking(move || runtime.block_on(work(&skill_manager)))
+        .await
+        .map_err(|e| format!("[TASK_JOIN_ERROR] Task join error: {}", e))?
 }
 
-/// 获取所有 skills
+/// 获取所有 skills（纯只读 SQL，零磁盘遍历副作用）
 #[tauri::command]
 pub async fn get_skills(state: State<'_, AppState>) -> Result<Vec<Skill>, String> {
     with_skill_manager_blocking(&state, |manager| {
-        manager.get_all_skills().map_err(|e| e.to_string())
+        manager.get_all_skills_cached().map_err(|e| e.to_string())
     })
     .await
 }
 
-/// 获取已安装的 skills
+/// 获取已安装的 skills（纯只读 SQL，零磁盘遍历副作用）
 #[tauri::command]
 pub async fn get_installed_skills(state: State<'_, AppState>) -> Result<Vec<Skill>, String> {
     with_skill_manager_blocking(&state, |manager| {
-        manager.get_installed_skills().map_err(|e| e.to_string())
+        manager
+            .get_installed_skills_cached()
+            .map_err(|e| e.to_string())
     })
     .await
 }
 
-/// 安装 skill
+/// 安装 skill（按统一锁序持有仓库缓存读锁 + 仓库分片锁 -> skills 读锁 + 单技能锁）
 #[tauri::command]
 pub async fn install_skill(
     state: State<'_, AppState>,
@@ -789,6 +877,16 @@ pub async fn install_skill(
     install_path: Option<String>,
     allow_partial_scan: Option<bool>,
 ) -> Result<(), String> {
+    let lock_key = state
+        .db
+        .get_skill_by_id(&skill_id)
+        .map_err(|e| e.to_string())?
+        .map(|s| repo_cache_lock_key(&s.repository_url, &skill_id))
+        .unwrap_or_else(|| skill_id.to_ascii_lowercase());
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
     with_skill_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -811,6 +909,17 @@ pub async fn prepare_skill_installation(
     skill_id: String,
     locale: String,
 ) -> Result<crate::models::security::SecurityReport, String> {
+    let lock_key = state
+        .db
+        .get_skill_by_id(&skill_id)
+        .map_err(|e| e.to_string())?
+        .map(|s| repo_cache_lock_key(&s.repository_url, &skill_id))
+        .unwrap_or_else(|| skill_id.to_ascii_lowercase());
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+
     with_skill_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -822,7 +931,7 @@ pub async fn prepare_skill_installation(
     .await
 }
 
-/// 确认安装技能：标记为已安装，并为 target_tools 创建链接
+/// 确认安装技能：从缓存复制到目标目录、标记为已安装并为 target_tools 创建链接
 #[tauri::command]
 pub async fn confirm_skill_installation(
     state: State<'_, AppState>,
@@ -831,9 +940,17 @@ pub async fn confirm_skill_installation(
     allow_partial_scan: Option<bool>,
     target_tools: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let skill_manager = Arc::clone(&state.skill_manager);
-    tokio::task::spawn_blocking(move || {
-        let manager = skill_manager.blocking_lock();
+    let lock_key = state
+        .db
+        .get_skill_by_id(&skill_id)
+        .map_err(|e| e.to_string())?
+        .map(|s| repo_cache_lock_key(&s.repository_url, &skill_id))
+        .unwrap_or_else(|| skill_id.to_ascii_lowercase());
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+    with_skill_manager_blocking(&state, move |manager| {
         manager
             .confirm_skill_installation(
                 &skill_id,
@@ -844,7 +961,6 @@ pub async fn confirm_skill_installation(
             .map_err(|e| e.to_string())
     })
     .await
-    .unwrap_or_else(|e| Err(format!("[TASK_JOIN_ERROR] Task join error: {}", e)))
 }
 
 /// 取消安装技能：删除已下载的文件
@@ -853,15 +969,21 @@ pub async fn cancel_skill_installation(
     state: State<'_, AppState>,
     skill_id: String,
 ) -> Result<(), String> {
-    let manager = state.skill_manager.lock().await;
-    manager
-        .cancel_skill_installation(&skill_id)
-        .map_err(|e| e.to_string())
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+    with_skill_manager_blocking(&state, move |manager| {
+        manager
+            .cancel_skill_installation(&skill_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// 卸载 skill
 #[tauri::command]
 pub async fn uninstall_skill(state: State<'_, AppState>, skill_id: String) -> Result<(), String> {
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
     with_skill_manager_blocking(&state, move |manager| {
         manager
             .uninstall_skill(&skill_id)
@@ -877,6 +999,8 @@ pub async fn uninstall_skill_path(
     skill_id: String,
     path: String,
 ) -> Result<(), String> {
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
     with_skill_manager_blocking(&state, move |manager| {
         manager
             .uninstall_skill_path(&skill_id, &path)
@@ -888,13 +1012,15 @@ pub async fn uninstall_skill_path(
 /// 删除 skill 记录
 #[tauri::command]
 pub async fn delete_skill(state: State<'_, AppState>, skill_id: String) -> Result<(), String> {
-    let _guard = state.skill_manager.lock().await;
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
     state.db.delete_skill(&skill_id).map_err(|e| e.to_string())
 }
 
 /// 扫描本地技能目录并导入未追踪的技能
 #[tauri::command]
 pub async fn scan_local_skills(state: State<'_, AppState>) -> Result<Vec<Skill>, String> {
+    let _skills_write_guard = state.skills_rwlock.write().await;
     with_skill_manager_blocking(&state, |manager| {
         manager.scan_local_skills().map_err(|e| e.to_string())
     })
@@ -902,9 +1028,9 @@ pub async fn scan_local_skills(state: State<'_, AppState>) -> Result<Vec<Skill>,
 }
 
 /// 强制按磁盘实际状态刷新已安装技能的工具链接，并返回刷新后的已安装列表。
-/// 供应用内更新安装后、手动重新扫描等场景显式调用，确保 Claude Code / Codex 等软链图标正确点亮。
 #[tauri::command]
 pub async fn refresh_skill_links(state: State<'_, AppState>) -> Result<Vec<Skill>, String> {
+    let _skills_write_guard = state.skills_rwlock.write().await;
     with_skill_manager_blocking(&state, |manager| {
         manager.refresh_skill_links().map_err(|e| e.to_string())
     })
@@ -917,6 +1043,16 @@ pub async fn clear_repository_cache(
     state: State<'_, AppState>,
     repo_id: String,
 ) -> Result<(), String> {
+    let _cache_read_guard = state.repo_cache_rwlock.read().await;
+    let repo = state
+        .db
+        .get_repository(&repo_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("[REPOSITORY_NOT_FOUND] 仓库不存在")?;
+
+    let lock_key = repo_cache_lock_key(&repo.url, &repo.id);
+    let _repo_cache_guard = state.repo_cache_locks.lock(&lock_key).await;
+
     let repo = state
         .db
         .get_repository(&repo_id)
@@ -953,18 +1089,20 @@ pub async fn clear_repository_cache(
                 .clear_repository_cache_metadata(&repo_id)
                 .map_err(|e| e.to_string())?;
 
-            // 然后删除文件（即使失败也不影响数据库一致性）
-            if let Some(parent) = checked_parent.as_deref() {
-                if let Err(e) = std::fs::remove_dir_all(parent) {
-                    log::warn!(
-                        "删除缓存目录失败，但数据库已清理: {:?}，错误: {}",
-                        parent,
-                        e
-                    );
-                    // 不返回错误，因为数据库已经一致
-                } else {
-                    log::info!("已删除缓存目录: {:?}", parent);
-                }
+            // 然后删除文件（卸荷至 blocking 线程，即使失败也不影响数据库一致性）
+            if let Some(parent) = checked_parent {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = std::fs::remove_dir_all(&parent) {
+                        log::warn!(
+                            "删除缓存目录失败，但数据库已清理: {:?}，错误: {}",
+                            parent,
+                            e
+                        );
+                    } else {
+                        log::info!("已删除缓存目录: {:?}", parent);
+                    }
+                })
+                .await;
             }
         }
     }
@@ -990,124 +1128,124 @@ pub async fn refresh_repository_cache(
 pub async fn clear_all_repository_caches(
     state: State<'_, AppState>,
 ) -> Result<ClearAllCachesResult, String> {
-    let repos = state.db.get_repositories().map_err(|e| e.to_string())?;
+    let _cache_write_guard = state.repo_cache_rwlock.write().await;
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let repos = db.get_repositories().map_err(|e| e.to_string())?;
+        let mut cleared_count = 0;
+        let mut failed_count = 0;
+        let mut total_size_freed: u64 = 0;
 
-    let mut cleared_count = 0;
-    let mut failed_count = 0;
-    let mut total_size_freed: u64 = 0;
+        let cache_base_dir = dirs::cache_dir()
+            .ok_or("[CACHE_DIR_UNAVAILABLE] 无法获取缓存目录".to_string())?
+            .join("agent-skills-guard")
+            .join("repositories");
 
-    // 获取缓存基础目录
-    let cache_base_dir = dirs::cache_dir()
-        .ok_or("[CACHE_DIR_UNAVAILABLE] 无法获取缓存目录".to_string())?
-        .join("agent-skills-guard")
-        .join("repositories");
+        if !cache_base_dir.exists() {
+            return Ok(ClearAllCachesResult {
+                total_repositories: repos.len(),
+                cleared_count: 0,
+                failed_count: 0,
+                total_size_freed: 0,
+            });
+        }
 
-    if !cache_base_dir.exists() {
-        // 缓存目录不存在，无需清理
-        return Ok(ClearAllCachesResult {
-            total_repositories: repos.len(),
-            cleared_count: 0,
-            failed_count: 0,
-            total_size_freed: 0,
-        });
-    }
+        for repo in &repos {
+            if let Some(cache_path) = &repo.cache_path {
+                let cache_path_buf = std::path::PathBuf::from(cache_path);
+                if let Some(parent) = cache_path_buf.parent() {
+                    let checked_parent = if parent.exists() {
+                        match crate::services::github::repository_cache_cleanup_target(
+                            parent,
+                            &cache_base_dir,
+                        ) {
+                            Ok(path) => Some(path),
+                            Err(error) => {
+                                log::warn!("{error}");
+                                failed_count += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let parent = checked_parent.as_deref().unwrap_or(parent);
 
-    for repo in &repos {
-        if let Some(cache_path) = &repo.cache_path {
-            let cache_path_buf = std::path::PathBuf::from(cache_path);
-
-            if let Some(parent) = cache_path_buf.parent() {
-                let checked_parent = if parent.exists() {
-                    match crate::services::github::repository_cache_cleanup_target(
-                        parent,
-                        &cache_base_dir,
-                    ) {
-                        Ok(path) => Some(path),
-                        Err(error) => {
-                            log::warn!("{error}");
-                            failed_count += 1;
-                            continue;
+                    if parent.exists() {
+                        if let Ok(size) = dir_size(parent) {
+                            total_size_freed += size;
                         }
                     }
-                } else {
-                    None
-                };
-                let parent = checked_parent.as_deref().unwrap_or(parent);
 
-                // 计算目录大小（在删除前）
-                if parent.exists() {
-                    if let Ok(size) = dir_size(parent) {
-                        total_size_freed += size;
-                    }
-                }
-
-                // 清除数据库中的缓存信息
-                if let Err(e) = state.db.clear_repository_cache_metadata(&repo.id) {
-                    log::warn!("清除仓库 {} 的缓存元数据失败: {}", repo.name, e);
-                    failed_count += 1;
-                    continue;
-                }
-
-                // 删除文件
-                if parent.exists() {
-                    if let Err(e) = std::fs::remove_dir_all(parent) {
-                        log::warn!("删除缓存目录失败: {:?}，错误: {}", parent, e);
+                    if let Err(e) = db.clear_repository_cache_metadata(&repo.id) {
+                        log::warn!("清除仓库 {} 的缓存元数据失败: {}", repo.name, e);
                         failed_count += 1;
+                        continue;
+                    }
+
+                    if parent.exists() {
+                        if let Err(e) = std::fs::remove_dir_all(parent) {
+                            log::warn!("删除缓存目录失败: {:?}，错误: {}", parent, e);
+                            failed_count += 1;
+                        } else {
+                            log::info!("已删除缓存目录: {:?}", parent);
+                            cleared_count += 1;
+                        }
                     } else {
-                        log::info!("已删除缓存目录: {:?}", parent);
                         cleared_count += 1;
                     }
-                } else {
-                    // 数据库中有记录但文件不存在，只清理元数据
-                    cleared_count += 1;
                 }
             }
         }
-    }
 
-    log::info!(
-        "清除所有缓存完成: 成功 {}, 失败 {}, 释放 {} 字节",
-        cleared_count,
-        failed_count,
-        total_size_freed
-    );
+        log::info!(
+            "清除所有缓存完成: 成功 {}, 失败 {}, 释放 {} 字节",
+            cleared_count,
+            failed_count,
+            total_size_freed
+        );
 
-    Ok(ClearAllCachesResult {
-        total_repositories: repos.len(),
-        cleared_count,
-        failed_count,
-        total_size_freed,
+        Ok(ClearAllCachesResult {
+            total_repositories: repos.len(),
+            cleared_count,
+            failed_count,
+            total_size_freed,
+        })
     })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
-/// 获取缓存统计信息
+/// 获取缓存统计信息（卸荷至 blocking 线程执行目录统计）
 #[tauri::command]
 pub async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
-    let repos = state.db.get_repositories().map_err(|e| e.to_string())?;
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let repos = db.get_repositories().map_err(|e| e.to_string())?;
+        let mut total_cached = 0;
+        let mut total_size: u64 = 0;
 
-    let mut total_cached = 0;
-    let mut total_size: u64 = 0;
-
-    for repo in &repos {
-        if let Some(cache_path) = &repo.cache_path {
-            if let Some(parent) = std::path::PathBuf::from(cache_path).parent() {
-                if parent.exists() {
-                    total_cached += 1;
-
-                    // 计算目录大小
-                    if let Ok(size) = dir_size(parent) {
-                        total_size += size;
+        for repo in &repos {
+            if let Some(cache_path) = &repo.cache_path {
+                if let Some(parent) = std::path::PathBuf::from(cache_path).parent() {
+                    if parent.exists() {
+                        total_cached += 1;
+                        if let Ok(size) = dir_size(parent) {
+                            total_size += size;
+                        }
                     }
                 }
             }
         }
-    }
 
-    Ok(CacheStats {
-        total_repositories: repos.len(),
-        cached_repositories: total_cached,
-        total_size_bytes: total_size,
+        Ok(CacheStats {
+            total_repositories: repos.len(),
+            cached_repositories: total_cached,
+            total_size_bytes: total_size,
+        })
     })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 /// 计算目录大小
@@ -1282,33 +1420,34 @@ pub async fn get_default_install_path() -> Result<String, String> {
     Ok(user_path.to_string_lossy().to_string())
 }
 
-/// 打开文件夹选择器，让用户选择自定义安装路径
+/// 打开文件夹选择器，让用户选择自定义安装路径（卸荷至 blocking 线程避免阻塞 Tokio worker）
 #[tauri::command]
 pub async fn select_custom_install_path(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    let folder_path = app
-        .dialog()
-        .file()
-        .set_title("选择技能安装目录")
-        .blocking_pick_folder();
+    tokio::task::spawn_blocking(move || {
+        let folder_path = app
+            .dialog()
+            .file()
+            .set_title("选择技能安装目录")
+            .blocking_pick_folder();
 
-    if let Some(file_path) = folder_path {
-        // 转换为 PathBuf
-        let path = std::path::PathBuf::from(file_path.to_string());
-
-        // 验证路径可写
-        let test_file = path.join(".write_test");
-        match std::fs::write(&test_file, "test") {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&test_file);
-                Ok(Some(path.to_string_lossy().to_string()))
+        if let Some(file_path) = folder_path {
+            let path = std::path::PathBuf::from(file_path.to_string());
+            let test_file = path.join(".write_test");
+            match std::fs::write(&test_file, "test") {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&test_file);
+                    Ok(Some(path.to_string_lossy().to_string()))
+                }
+                Err(_) => Err("[DIR_NOT_WRITABLE] 选择的目录不可写，请检查权限".to_string()),
             }
-            Err(_) => Err("[DIR_NOT_WRITABLE] 选择的目录不可写，请检查权限".to_string()),
+        } else {
+            Ok(None)
         }
-    } else {
-        Ok(None)
-    }
+    })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 #[cfg(test)]
@@ -1325,23 +1464,9 @@ mod install_path_tests {
     }
 }
 
-use crate::commands::featured_marketplaces::{
-    download_remote_yaml, remove_cache_file, write_yaml_cache, FEATURED_MARKETPLACES_REMOTE_URL,
+use crate::services::featured_yaml::{
+    load_cached_or_default, refresh_and_cache, DEFAULT_FEATURED_YAML, FEATURED_REMOTE_URL,
 };
-
-const DEFAULT_FEATURED_REPOSITORIES_YAML: &str = include_str!("../../../featured-marketplace.yaml");
-
-fn featured_repositories_cache_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    std::fs::create_dir_all(&app_dir)
-        .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_dir.join("featured-repositories.yaml"))
-}
 
 #[derive(Debug, serde::Deserialize)]
 struct FeaturedRepositoriesWrapper {
@@ -1353,13 +1478,12 @@ fn parse_featured_repositories_yaml(
     yaml_content: &str,
 ) -> Result<FeaturedRepositoriesConfig, String> {
     let wrapper: FeaturedRepositoriesWrapper = serde_yaml::from_str(yaml_content)
-        .map_err(|e| format!("Failed to parse featured repositories wrapper: {}", e))?;
+        .map_err(|e| format!("Failed to parse featured repositories wrapper: {e}"))?;
     if let Some(config) = wrapper.repositories {
         return Ok(config);
     }
-
     serde_yaml::from_str::<FeaturedRepositoriesConfig>(yaml_content)
-        .map_err(|e| format!("Failed to parse featured repositories: {}", e))
+        .map_err(|e| format!("Failed to parse featured repositories: {e}"))
 }
 
 /// 获取精选仓库列表
@@ -1367,24 +1491,13 @@ fn parse_featured_repositories_yaml(
 pub async fn get_featured_repositories(
     app: tauri::AppHandle,
 ) -> Result<FeaturedRepositoriesConfig, String> {
-    // 1) 优先读取 app_data_dir 下的缓存文件（支持在线刷新后持久化）
-    let cache_path = featured_repositories_cache_path(&app)?;
-    if let Ok(cached_yaml) = std::fs::read_to_string(&cache_path) {
-        match parse_featured_repositories_yaml(&cached_yaml) {
-            Ok(config) => return Ok(config),
-            Err(e) => {
-                log::warn!(
-                    "精选仓库缓存文件解析失败，将回退到内置默认配置: {:?}, 错误: {}",
-                    cache_path,
-                    e
-                );
-                remove_cache_file(&cache_path);
-            }
-        }
-    }
-
-    // 2) 回退到编译期内置的默认 YAML（用于首次启动/离线/打包环境）
-    parse_featured_repositories_yaml(DEFAULT_FEATURED_REPOSITORIES_YAML)
+    load_cached_or_default(
+        &app,
+        "featured-repositories.yaml",
+        DEFAULT_FEATURED_YAML,
+        "精选仓库",
+        parse_featured_repositories_yaml,
+    )
 }
 
 /// 刷新精选仓库列表（从 GitHub 下载最新 YAML 并写入 app_data_dir 缓存）
@@ -1392,16 +1505,13 @@ pub async fn get_featured_repositories(
 pub async fn refresh_featured_repositories(
     app: tauri::AppHandle,
 ) -> Result<FeaturedRepositoriesConfig, String> {
-    let cache_path = featured_repositories_cache_path(&app)?;
-    let yaml_content = download_remote_yaml(FEATURED_MARKETPLACES_REMOTE_URL).await?;
-
-    let config = parse_featured_repositories_yaml(&yaml_content).map_err(|e| {
-        remove_cache_file(&cache_path);
-        format!("Failed to parse downloaded featured repositories: {}", e)
-    })?;
-
-    write_yaml_cache(&cache_path, &yaml_content)?;
-    Ok(config)
+    refresh_and_cache(
+        &app,
+        "featured-repositories.yaml",
+        FEATURED_REMOTE_URL,
+        parse_featured_repositories_yaml,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1482,58 +1592,61 @@ pub async fn reset_app_data(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _skills = state.skill_manager.lock().await;
-    let _plugins = state.plugin_manager.lock().await;
+    let _cache_write_guard = state.repo_cache_rwlock.write().await;
+    let _skills_write_guard = state.skills_rwlock.write().await;
+    let _plugins_write_guard = state.plugins_rwlock.write().await;
     let _cli = state.local_cli_operation.lock().await;
+    state.local_cli_generation.fetch_add(1, Ordering::SeqCst);
     *state
         .cli_scan_cache
         .write()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    // 1) 清空数据库内容（保留表结构与迁移）
-    state
-        .db
-        .reset_all_data()
-        .map_err(|e| format!("Failed to reset database: {}", e))?;
 
-    // 2) 清理 app_data_dir 下除数据库文件外的内容（如精选仓库缓存、可能的设置文件）
+    let db = Arc::clone(&state.db);
     let app_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("Failed to get app data directory: {}", e))?;
 
-    if let Ok(entries) = std::fs::read_dir(&app_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    tokio::task::spawn_blocking(move || {
+        // 1) 清空数据库内容（含 WAL checkpoint 与 VACUUM，放在 blocking 线程）
+        db.reset_all_data()
+            .map_err(|e| format!("Failed to reset database: {}", e))?;
 
-            // 数据库相关文件保持在位（连接仍在使用中；内容已在上方清空）
-            if file_name.starts_with("agent-skills.db") {
-                continue;
-            }
-
-            if path.is_dir() {
-                if let Err(e) = std::fs::remove_dir_all(&path) {
-                    log::warn!("清理 app data 子目录失败: {:?}, 错误: {}", path, e);
+        // 2) 清理 app_data_dir 下除数据库文件外的内容
+        if let Ok(entries) = std::fs::read_dir(&app_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if file_name.starts_with("agent-skills.db") {
+                    continue;
                 }
-            } else if path.exists() {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    log::warn!("清理 app data 文件失败: {:?}, 错误: {}", path, e);
+                if path.is_dir() {
+                    if let Err(e) = std::fs::remove_dir_all(&path) {
+                        log::warn!("清理 app data 子目录失败: {:?}, 错误: {}", path, e);
+                    }
+                } else if path.exists() {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        log::warn!("清理 app data 文件失败: {:?}, 错误: {}", path, e);
+                    }
                 }
             }
         }
-    }
 
-    // 3) 清理 cache_dir 下的应用缓存（仓库压缩包、staging、备份等）
-    if let Some(cache_dir) = dirs::cache_dir() {
-        let cache_root = cache_dir.join("agent-skills-guard");
-        if cache_root.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&cache_root) {
-                log::warn!("清理 cache_dir 失败: {:?}, 错误: {}", cache_root, e);
+        // 3) 清理 cache_dir 下的应用缓存
+        if let Some(cache_dir) = dirs::cache_dir() {
+            let cache_root = cache_dir.join("agent-skills-guard");
+            if cache_root.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&cache_root) {
+                    log::warn!("清理 cache_dir 失败: {:?}, 错误: {}", cache_root, e);
+                }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 /// 检查仓库是否已添加
@@ -1546,34 +1659,79 @@ pub async fn is_repository_added(state: State<'_, AppState>, url: String) -> Res
         .map_err(|e| e.to_string())
 }
 
-/// 检查已安装技能的更新（并发发送 API 请求，限流避免触发 GitHub rate limit）
+/// 检查已安装技能的更新：按 (owner, repo) 分组先查仓库 HEAD SHA，未变动仓库整组短路跳过单技能 API 请求。
 /// 返回：Vec<(skill_id, latest_commit_sha)>
 #[tauri::command]
 pub async fn check_skills_updates(
     state: State<'_, AppState>,
 ) -> Result<Vec<(String, String)>, String> {
-    let installed_skills = {
-        let manager = state.skill_manager.lock().await;
-        manager.get_installed_skills().map_err(|e| e.to_string())?
-    };
+    let installed_skills = with_skill_manager_blocking(&state, |manager| {
+        manager
+            .get_installed_skills_cached()
+            .map_err(|e| e.to_string())
+    })
+    .await?;
 
     let github = Arc::clone(&state.github);
     let semaphore = Arc::new(Semaphore::new(8));
 
-    let tasks: Vec<_> = installed_skills
+    // 1. 按 (owner, repo) 分组，先并发拉取每个仓库的 HEAD SHA
+    let mut skills_by_repo: HashMap<(String, String), Vec<Skill>> = HashMap::new();
+    for skill in installed_skills
         .into_iter()
         .filter(|s| s.repository_url != LOCAL_REPOSITORY_URL)
-        .filter_map(|skill| {
-            let (owner, repo) = match Repository::from_github_url(&skill.repository_url) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!("无法解析仓库 URL {}: {}", skill.repository_url, e);
-                    return None;
+    {
+        match Repository::from_github_url(&skill.repository_url) {
+            Ok((owner, repo)) => {
+                skills_by_repo.entry((owner, repo)).or_default().push(skill);
+            }
+            Err(e) => log::warn!("无法解析仓库 URL {}: {}", skill.repository_url, e),
+        }
+    }
+
+    let mut head_tasks = Vec::with_capacity(skills_by_repo.len());
+    for (owner, repo) in skills_by_repo.keys().cloned() {
+        let github = Arc::clone(&github);
+        let sem = Arc::clone(&semaphore);
+        head_tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let head = github
+                .get_repository_default_branch_sha(&owner, &repo)
+                .await
+                .ok()
+                .flatten();
+            ((owner, repo), head)
+        }));
+    }
+
+    let mut repo_heads: HashMap<(String, String), Option<String>> = HashMap::new();
+    for task in head_tasks {
+        if let Ok((key, head)) = task.await {
+            repo_heads.insert(key, head);
+        }
+    }
+
+    // 2. 对 installed_commit_sha 与仓库 HEAD 匹配的技能直接短路跳过；其余并发执行路径级检查
+    let mut tasks = Vec::new();
+    for ((owner, repo), repo_skills) in skills_by_repo {
+        let repo_head = repo_heads
+            .get(&(owner.clone(), repo.clone()))
+            .cloned()
+            .flatten();
+        for skill in repo_skills {
+            if let (Some(installed), Some(head)) =
+                (skill.installed_commit_sha.as_deref(), repo_head.as_deref())
+            {
+                if crate::services::github::shas_match(installed, head) {
+                    log::debug!("技能 {} 与仓库 HEAD 匹配，短路跳过更新查询", skill.name);
+                    continue;
                 }
-            };
+            }
             let github = Arc::clone(&github);
             let sem = Arc::clone(&semaphore);
-            Some(tokio::spawn(async move {
+            let owner = owner.clone();
+            let repo = repo.clone();
+            tasks.push(tokio::spawn(async move {
                 let _permit = sem.acquire().await.unwrap();
                 let result = github
                     .check_skill_update(
@@ -1584,13 +1742,11 @@ pub async fn check_skills_updates(
                     )
                     .await;
                 (skill.id, skill.name, result)
-            }))
-        })
-        .collect();
+            }));
+        }
+    }
 
     let mut updates = Vec::new();
-    // 旧数据可能把仓库 HEAD 当作 installed SHA，导致每次都需要回退查询；
-    // 命中即修，避免长期付出 2× API 成本。
     let mut canonical_corrections: Vec<(String, String)> = Vec::new();
     for task in tasks {
         match task.await {
@@ -1628,25 +1784,28 @@ pub async fn check_skills_updates(
     }
 
     if !canonical_corrections.is_empty() {
-        let manager = state.skill_manager.lock().await;
-        let mut migrated = 0usize;
-        for (skill_id, sha) in &canonical_corrections {
-            match manager.migrate_installed_commit_sha(skill_id, sha) {
-                Ok(true) => migrated += 1,
-                Ok(false) => {}
-                Err(e) => log::warn!(
-                    "写回 skill {} 的 installed_commit_sha 失败: {}",
-                    skill_id,
-                    e
-                ),
+        let manager = Arc::clone(&state.skill_manager);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut migrated = 0usize;
+            for (skill_id, sha) in &canonical_corrections {
+                match manager.migrate_installed_commit_sha(skill_id, sha) {
+                    Ok(true) => migrated += 1,
+                    Ok(false) => {}
+                    Err(e) => log::warn!(
+                        "写回 skill {} 的 installed_commit_sha 失败: {}",
+                        skill_id,
+                        e
+                    ),
+                }
             }
-        }
-        if migrated > 0 {
-            log::info!(
-                "已迁移 {} 个技能的 installed_commit_sha 为 path-aware 形态",
-                migrated
-            );
-        }
+            if migrated > 0 {
+                log::info!(
+                    "已迁移 {} 个技能的 installed_commit_sha 为 path-aware 形态",
+                    migrated
+                );
+            }
+        })
+        .await;
     }
 
     log::info!("检查更新完成，发现 {} 个技能有更新", updates.len());
@@ -1660,6 +1819,8 @@ pub async fn prepare_skill_update(
     skill_id: String,
     locale: String,
 ) -> Result<(crate::models::security::SecurityReport, Vec<String>), String> {
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
     with_skill_manager_async_blocking(&state, move |manager| {
         Box::pin(async move {
             manager
@@ -1679,9 +1840,9 @@ pub async fn confirm_skill_update(
     force_overwrite: bool,
     allow_partial_scan: Option<bool>,
 ) -> Result<(), String> {
-    let skill_manager = Arc::clone(&state.skill_manager);
-    tokio::task::spawn_blocking(move || {
-        let manager = skill_manager.blocking_lock();
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+    with_skill_manager_blocking(&state, move |manager| {
         manager
             .confirm_skill_update(
                 &skill_id,
@@ -1691,7 +1852,6 @@ pub async fn confirm_skill_update(
             .map_err(|e| e.to_string())
     })
     .await
-    .unwrap_or_else(|e| Err(format!("[TASK_JOIN_ERROR] Task join error: {}", e)))
 }
 
 /// 取消技能更新
@@ -1700,18 +1860,21 @@ pub async fn cancel_skill_update(
     state: State<'_, AppState>,
     skill_id: String,
 ) -> Result<(), String> {
-    let manager = state.skill_manager.lock().await;
-    manager
-        .cancel_skill_update(&skill_id)
-        .map_err(|e| e.to_string())
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+    with_skill_manager_blocking(&state, move |manager| {
+        manager
+            .cancel_skill_update(&skill_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
-/// 检查并自动扫描未扫描的仓库（用于首次启动）
+/// 检查并自动并发扫描未扫描的仓库（Semaphore(4) 限流）
 #[tauri::command]
 pub async fn auto_scan_unscanned_repositories(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
-    // 获取所有未扫描的仓库
     let unscanned_repos = state
         .db
         .get_unscanned_repositories()
@@ -1723,25 +1886,50 @@ pub async fn auto_scan_unscanned_repositories(
     }
 
     log::info!(
-        "发现 {} 个未扫描的仓库，开始自动扫描...",
+        "发现 {} 个未扫描的仓库，开始并发自动扫描...",
         unscanned_repos.len()
     );
 
-    let mut scanned_repos = Vec::new();
-
-    // 逐个扫描仓库
+    let semaphore = Arc::new(Semaphore::new(4));
+    let mut tasks = Vec::with_capacity(unscanned_repos.len());
     for repo_id in unscanned_repos {
-        log::info!("自动扫描仓库: {}", repo_id);
+        let db = Arc::clone(&state.db);
+        let github = Arc::clone(&state.github);
+        let rwlock = Arc::clone(&state.repo_cache_rwlock);
+        let locks = Arc::clone(&state.repo_cache_locks);
+        let skills_rw = Arc::clone(&state.skills_rwlock);
+        let plugins_rw = Arc::clone(&state.plugins_rwlock);
+        let sem = Arc::clone(&semaphore);
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            log::info!("自动扫描仓库: {}", repo_id);
+            match scan_repository_inner(
+                db,
+                github,
+                rwlock,
+                locks,
+                skills_rw,
+                plugins_rw,
+                repo_id.clone(),
+            )
+            .await
+            {
+                Ok(skills) => {
+                    log::info!("仓库 {} 扫描成功，发现 {} 个技能", repo_id, skills.len());
+                    Some(repo_id)
+                }
+                Err(e) => {
+                    log::warn!("仓库 {} 扫描失败: {}", repo_id, e);
+                    None
+                }
+            }
+        }));
+    }
 
-        match scan_repository(state.clone(), repo_id.clone()).await {
-            Ok(skills) => {
-                log::info!("仓库 {} 扫描成功，发现 {} 个技能", repo_id, skills.len());
-                scanned_repos.push(repo_id);
-            }
-            Err(e) => {
-                log::warn!("仓库 {} 扫描失败: {}", repo_id, e);
-                // 继续扫描下一个仓库，不中断整个流程
-            }
+    let mut scanned_repos = Vec::new();
+    for task in tasks {
+        if let Ok(Some(repo_id)) = task.await {
+            scanned_repos.push(repo_id);
         }
     }
 
@@ -1749,17 +1937,19 @@ pub async fn auto_scan_unscanned_repositories(
     Ok(scanned_repos)
 }
 
-/// 列出所有支持的编程工具及其状态
+/// 列出所有支持的编程工具及其状态（纯只读 SQL，零磁盘遍历副作用）
 #[tauri::command]
 pub async fn list_agent_tools(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::services::AgentToolInfo>, String> {
     use crate::services::agent_tools::{AgentTool, AgentToolInfo};
 
-    let skills = {
-        let manager = state.skill_manager.lock().await;
-        manager.get_installed_skills().map_err(|e| e.to_string())?
-    };
+    let skills = with_skill_manager_blocking(&state, |manager| {
+        manager
+            .get_installed_skills_cached()
+            .map_err(|e| e.to_string())
+    })
+    .await?;
 
     let tool_list = AgentTool::all()
         .into_iter()
@@ -1779,27 +1969,34 @@ pub async fn list_agent_tools(
     Ok(tool_list)
 }
 
-/// 为指定 skill 重建到目标工具的链接
+/// 为指定 skill 重建到目标工具的链接（按 skill_id 串行化并卸荷至 blocking 线程）
 #[tauri::command]
 pub async fn sync_skill_to_tools(
     state: State<'_, AppState>,
     skill_id: String,
     tools: Vec<String>,
 ) -> Result<(), String> {
-    let manager = state.skill_manager.lock().await;
-    manager
-        .sync_skill_to_tools(&skill_id, tools)
-        .map_err(|e| e.to_string())
+    let _skills_read_guard = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
+    with_skill_manager_blocking(&state, move |manager| {
+        manager
+            .sync_skill_to_tools(&skill_id, tools)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
-/// 批量为所有受管 skill 同步到指定工具
+/// 批量为所有受管 skill 同步到指定工具（持有 skills_rwlock 写锁并卸荷至 blocking 线程）
 #[tauri::command]
 pub async fn sync_all_skills_to_tools(
     state: State<'_, AppState>,
     tools: Vec<String>,
 ) -> Result<(), String> {
-    let manager = state.skill_manager.lock().await;
-    manager
-        .sync_all_skills_to_tools(tools)
-        .map_err(|e| e.to_string())
+    let _skills_write_guard = state.skills_rwlock.write().await;
+    with_skill_manager_blocking(&state, move |manager| {
+        manager
+            .sync_all_skills_to_tools(tools)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }

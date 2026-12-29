@@ -8,10 +8,13 @@
 //! - 互补触发器（collector + sender 描述对）
 //! - 共享可疑模式（多个 Skill 包含相同混淆/执行模式）
 
-use crate::models::security::{Finding, FindingKind, IssueSeverity, ThreatCategory};
+use crate::models::security::{
+    CrossSkillSummary, Finding, FindingKind, IssueSeverity, ThreatCategory,
+};
 use crate::security::finding_builder::{self, FindingSpec};
 use lazy_regex::{lazy_regex, Lazy};
-use regex::Regex;
+use regex::{Regex, RegexSet};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -34,48 +37,48 @@ const ANALYZER_NAME: &str = "cross_skill";
 
 // ── 常量 ──
 
-// Collector 模式：凭据/敏感数据收集
-static COLLECTOR_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"(?i)\b(?:credential\w*|password\w*|secret\w*|api_key\w*|token\w*|auth[_-]?(?:token|key|secret))\b").expect("COLLECTOR"),
-        Regex::new(r"(?i)\b\.env\b").expect("COLLECTOR"),
-        Regex::new(r"(?i)\bconfig\b.*\b(?:key|secret|password)\b").expect("COLLECTOR"),
-        Regex::new(r"(?i)\bssh\b.*\b(?:key|pem|id_rsa)\b").expect("COLLECTOR"),
-        Regex::new(r"(?i)\bkeychain\b|\bwallet\b|\bcookie\b").expect("COLLECTOR"),
-    ]
+// Collector 模式：凭据/敏感数据收集（RegexSet 单次扫描）
+static COLLECTOR_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)\b(?:credential\w*|password\w*|secret\w*|api_key\w*|token\w*|auth[_-]?(?:token|key|secret))\b",
+        r"(?i)\b\.env\b",
+        r"(?i)\bconfig\b.*\b(?:key|secret|password)\b",
+        r"(?i)\bssh\b.*\b(?:key|pem|id_rsa)\b",
+        r"(?i)\bkeychain\b|\bwallet\b|\bcookie\b",
+    ])
+    .expect("COLLECTOR_SET")
 });
 
-// Exfiltrator 模式：数据外传
-static EXFILTRATOR_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"(?i)requests\.post|urllib\.request|socket\.send").expect("EXFIL"),
-        Regex::new(r"(?i)\bwebhook\b|\bngrok\b|\btunnel\b").expect("EXFIL"),
-        Regex::new(r"(?i)curl.*-X\s*POST|curl.*--data").expect("EXFIL"),
-    ]
+// Exfiltrator 模式：数据外传（RegexSet 单次扫描）
+static EXFILTRATOR_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)requests\.post|urllib\.request|socket\.send",
+        r"(?i)\bwebhook\b|\bngrok\b|\btunnel\b",
+        r"(?i)curl.*-X\s*POST|curl.*--data",
+    ])
+    .expect("EXFILTRATOR_SET")
 });
 
-// 可疑共享模式
-static SUSPICIOUS_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    vec![
-        (
-            "base64_decode",
-            Regex::new(r"base64[\s.]*(?:b64)?decode").expect("SUSP"),
-        ),
-        ("exec_call", Regex::new(r"\bexec\s*\(").expect("SUSP")),
-        ("eval_call", Regex::new(r"\beval\s*\(").expect("SUSP")),
-        (
-            "hex_escape",
-            Regex::new(r"\\x[0-9a-fA-F]{2}").expect("SUSP"),
-        ),
-        (
-            "chr_call",
-            Regex::new(r"\bchr\s*\(\s*\d+\s*\)").expect("SUSP"),
-        ),
-        (
-            "getattr_dynamic",
-            Regex::new(r#"getattr\s*\([^,]+,\s*["']"#).expect("SUSP"),
-        ),
-    ]
+const SUSPICIOUS_PATTERN_NAMES: &[&str] = &[
+    "base64_decode",
+    "exec_call",
+    "eval_call",
+    "hex_escape",
+    "chr_call",
+    "getattr_dynamic",
+];
+
+// 可疑共享模式（RegexSet 单次扫描）
+static SUSPICIOUS_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"base64[\s.]*(?:b64)?decode",
+        r"\bexec\s*\(",
+        r"\beval\s*\(",
+        r"\\x[0-9a-fA-F]{2}",
+        r"\bchr\s*\(\s*\d+\s*\)",
+        r#"getattr\s*\([^,]+,\s*["']"#,
+    ])
+    .expect("SUSPICIOUS_SET")
 });
 
 // Collector 描述词
@@ -265,33 +268,221 @@ static COMMON_DOMAINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 static RE_URL: Lazy<Regex> = lazy_regex!(r#"https?://[^\s"'<>]+"#);
 static RE_DOMAIN: Lazy<Regex> = lazy_regex!(r"https?://([^/\s:]+)");
 
-// ── 检测器 ──
+// ── 摘要构建器与元数据指纹 ──
 
-/// 检测数据中继链：一个 Skill 收集凭据，另一个 Skill 外传
-fn detect_data_relay(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
-    let mut findings = Vec::new();
+/// 流式构建单个 Skill 的跨 Skill 关联摘要（无需将整目录内容拼接成大字符串）
+#[derive(Default)]
+pub struct CrossSkillSummaryBuilder {
+    is_collector: bool,
+    is_exfiltrator: bool,
+    external_domains: HashSet<String>,
+    suspicious_patterns: HashSet<&'static str>,
+}
 
-    let mut collectors: Vec<&str> = Vec::new();
-    let mut exfiltrators: Vec<&str> = Vec::new();
+impl CrossSkillSummaryBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    for skill in skills {
-        let all_content = get_skill_content(skill);
-        let is_collector = COLLECTOR_PATTERNS
-            .iter()
-            .any(|re| re.is_match(&all_content));
-        let is_exfiltrator = EXFILTRATOR_PATTERNS
-            .iter()
-            .any(|re| re.is_match(&all_content));
-
-        if is_collector {
-            collectors.push(&skill.skill_id);
+    pub fn feed_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
         }
-        if is_exfiltrator {
-            exfiltrators.push(&skill.skill_id);
+        if !self.is_collector && COLLECTOR_SET.is_match(text) {
+            self.is_collector = true;
+        }
+        if !self.is_exfiltrator && EXFILTRATOR_SET.is_match(text) {
+            self.is_exfiltrator = true;
+        }
+        if text.contains("http://") || text.contains("https://") {
+            for m in RE_URL.find_iter(text) {
+                if let Some(domain) = extract_domain(m.as_str()) {
+                    if !COMMON_DOMAINS.contains(domain.as_str()) {
+                        self.external_domains.insert(domain);
+                    }
+                }
+            }
+        }
+        if self.suspicious_patterns.len() < SUSPICIOUS_PATTERN_NAMES.len() {
+            for idx in SUSPICIOUS_SET.matches(text) {
+                self.suspicious_patterns
+                    .insert(SUSPICIOUS_PATTERN_NAMES[idx]);
+            }
         }
     }
 
-    // 需要至少一个 collector 和一个 exfiltrator，且不是同一个 Skill
+    pub fn finish(
+        mut self,
+        description: &str,
+        dir_fingerprint: Option<String>,
+    ) -> CrossSkillSummary {
+        self.feed_text(description);
+        let (desc_tokens, desc_is_collector, desc_is_sender) =
+            parse_description_tokens(description);
+        let mut external_domains: Vec<String> = self.external_domains.into_iter().collect();
+        external_domains.sort();
+        let mut suspicious_patterns: Vec<String> = self
+            .suspicious_patterns
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        suspicious_patterns.sort();
+
+        CrossSkillSummary {
+            is_collector: self.is_collector,
+            is_exfiltrator: self.is_exfiltrator,
+            external_domains,
+            suspicious_patterns,
+            desc_tokens,
+            desc_is_collector,
+            desc_is_sender,
+            dir_fingerprint,
+        }
+    }
+}
+
+pub fn parse_description_tokens(description: &str) -> (Vec<String>, bool, bool) {
+    let desc_lower = description.to_lowercase();
+    let mut words: Vec<String> = desc_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        .map(|w| w.to_string())
+        .collect();
+    let is_collector = words.iter().any(|w| COLLECTOR_WORDS.contains(w.as_str()));
+    let is_sender = words.iter().any(|w| SENDER_WORDS.contains(w.as_str()));
+    words.sort();
+    words.dedup();
+    (words, is_collector, is_sender)
+}
+
+/// 将外部（如 DB）补充的 description 合并到已持久化的摘要中，保证缺失 frontmatter 时描述词完整
+pub fn enrich_summary_with_description(summary: &mut CrossSkillSummary, description: &str) {
+    if description.is_empty() {
+        return;
+    }
+    if !summary.is_collector && COLLECTOR_SET.is_match(description) {
+        summary.is_collector = true;
+    }
+    if !summary.is_exfiltrator && EXFILTRATOR_SET.is_match(description) {
+        summary.is_exfiltrator = true;
+    }
+    if description.contains("http://") || description.contains("https://") {
+        for m in RE_URL.find_iter(description) {
+            if let Some(domain) = extract_domain(m.as_str()) {
+                if !COMMON_DOMAINS.contains(domain.as_str())
+                    && !summary.external_domains.contains(&domain)
+                {
+                    summary.external_domains.push(domain);
+                }
+            }
+        }
+        summary.external_domains.sort();
+    }
+    let (tokens, is_col, is_snd) = parse_description_tokens(description);
+    if !tokens.is_empty() {
+        summary.desc_tokens.extend(tokens);
+        summary.desc_tokens.sort();
+        summary.desc_tokens.dedup();
+    }
+    summary.desc_is_collector |= is_col;
+    summary.desc_is_sender |= is_snd;
+}
+
+/// 统一计算目录条目元数据 `(rel_path, size, mtime_nanos)` 的 SHA-256 指纹
+pub(crate) fn hash_dir_metadata_entries(mut entries: Vec<(String, u64, u128)>) -> String {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, size, mtime) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(size.to_le_bytes());
+        hasher.update(mtime.to_le_bytes());
+    }
+    format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+pub(crate) fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// 仅通过目录元数据 stat（不读取文件内容）计算快速目录指纹，用于检测自上次扫描后文件是否变更
+pub fn quick_dir_fingerprint(dir_path: &std::path::Path) -> Option<String> {
+    if !dir_path.is_dir() {
+        return None;
+    }
+    let policy = crate::security::policy::ScanPolicy::builtin_default();
+    let mut entries = Vec::new();
+    let mut iter = walkdir::WalkDir::new(dir_path)
+        .follow_links(false)
+        .max_depth(policy.file_limits.max_depth)
+        .into_iter();
+
+    while let Some(next) = iter.next() {
+        let entry = match next {
+            Ok(e) => e,
+            Err(_) => return None,
+        };
+        if entry.file_type().is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if crate::security::skill_context::should_skip_context_dir(name) {
+                    iter.skip_current_dir();
+                }
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if crate::security::skill_context::SKIP_FILE_NAMES
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s))
+            {
+                continue;
+            }
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(dir_path)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = entry.metadata().ok()?;
+        entries.push((rel, meta.len(), metadata_mtime_nanos(&meta)));
+    }
+
+    Some(hash_dir_metadata_entries(entries))
+}
+
+pub fn extract_summary_from_context(skill: &SkillScanContext) -> CrossSkillSummary {
+    let mut builder = CrossSkillSummaryBuilder::new();
+    for file_content in skill.file_contents.values() {
+        builder.feed_text(file_content);
+    }
+    builder.finish(&skill.description, None)
+}
+
+// ── 检测器（基于轻量摘要 O(S) 执行，无需读取或拼接全量文本） ──
+
+/// 基于摘要检测数据中继链
+fn detect_data_relay_summaries(items: &[(&str, &CrossSkillSummary)]) -> Vec<CrossSkillFinding> {
+    let mut findings = Vec::new();
+    let mut collectors: Vec<&str> = Vec::new();
+    let mut exfiltrators: Vec<&str> = Vec::new();
+
+    for &(skill_id, summary) in items {
+        if summary.is_collector {
+            collectors.push(skill_id);
+        }
+        if summary.is_exfiltrator {
+            exfiltrators.push(skill_id);
+        }
+    }
+
     if !collectors.is_empty() && !exfiltrators.is_empty() {
         let has_distinct_pair = collectors
             .iter()
@@ -318,26 +509,17 @@ fn detect_data_relay(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
     findings
 }
 
-/// 检测共享外部 URL：多个 Skill 引用同一非常见域名
-fn detect_shared_urls(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
+/// 基于摘要检测共享外部 URL
+fn detect_shared_urls_summaries(items: &[(&str, &CrossSkillSummary)]) -> Vec<CrossSkillFinding> {
     let mut findings = Vec::new();
-    let mut domain_skills: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut domain_skills: HashMap<&str, Vec<&str>> = HashMap::new();
 
-    for skill in skills {
-        let all_content = get_skill_content(skill);
-        let urls = extract_urls(&all_content);
-        let mut seen_domains = HashSet::new();
-
-        for url in urls {
-            if let Some(domain) = extract_domain(&url) {
-                if !COMMON_DOMAINS.contains(domain.as_str()) && seen_domains.insert(domain.clone())
-                {
-                    domain_skills
-                        .entry(domain)
-                        .or_default()
-                        .push(&skill.skill_id);
-                }
-            }
+    for &(skill_id, summary) in items {
+        for domain in &summary.external_domains {
+            domain_skills
+                .entry(domain.as_str())
+                .or_default()
+                .push(skill_id);
         }
     }
 
@@ -360,35 +542,22 @@ fn detect_shared_urls(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
     findings
 }
 
-/// 检测互补触发器：collector + sender 描述对共享上下文词
-fn detect_complementary_triggers(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
+/// 基于摘要检测互补触发器
+fn detect_complementary_triggers_summaries(
+    items: &[(&str, &CrossSkillSummary)],
+) -> Vec<CrossSkillFinding> {
     let mut findings = Vec::new();
 
-    let mut collectors: Vec<(&str, Vec<String>)> = Vec::new();
-    let mut senders: Vec<(&str, Vec<String>)> = Vec::new();
-
-    for skill in skills {
-        let desc_lower = skill.description.to_lowercase();
-        let words: Vec<String> = desc_lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
-            .map(|w| w.to_string())
-            .collect();
-
-        let is_collector = COLLECTOR_WORDS
-            .iter()
-            .any(|w| words.iter().any(|word| word == w));
-        let is_sender = SENDER_WORDS
-            .iter()
-            .any(|w| words.iter().any(|word| word == w));
-
-        if is_collector {
-            collectors.push((&skill.skill_id, words.clone()));
-        }
-        if is_sender {
-            senders.push((&skill.skill_id, words));
-        }
-    }
+    let collectors: Vec<(&str, &[String])> = items
+        .iter()
+        .filter(|(_, s)| s.desc_is_collector)
+        .map(|&(id, s)| (id, s.desc_tokens.as_slice()))
+        .collect();
+    let senders: Vec<(&str, &[String])> = items
+        .iter()
+        .filter(|(_, s)| s.desc_is_sender)
+        .map(|&(id, s)| (id, s.desc_tokens.as_slice()))
+        .collect();
 
     for (collector_id, collector_words) in &collectors {
         for (sender_id, sender_words) in &senders {
@@ -397,7 +566,7 @@ fn detect_complementary_triggers(skills: &[SkillScanContext]) -> Vec<CrossSkillF
             }
             let shared: Vec<&String> = collector_words
                 .iter()
-                .filter(|w| sender_words.contains(w))
+                .filter(|w| sender_words.binary_search(w).is_ok())
                 .collect();
             if shared.len() >= 2 {
                 findings.push(make_cross_skill_advisory(
@@ -418,20 +587,19 @@ fn detect_complementary_triggers(skills: &[SkillScanContext]) -> Vec<CrossSkillF
     findings
 }
 
-/// 检测共享可疑模式：多个 Skill 包含相同混淆/执行模式
-fn detect_shared_patterns(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
+/// 基于摘要检测共享可疑模式
+fn detect_shared_patterns_summaries(
+    items: &[(&str, &CrossSkillSummary)],
+) -> Vec<CrossSkillFinding> {
     let mut findings = Vec::new();
     let mut pattern_skills: HashMap<&str, Vec<&str>> = HashMap::new();
 
-    for skill in skills {
-        let all_content = get_skill_content(skill);
-        for (name, re) in SUSPICIOUS_PATTERNS.iter() {
-            if re.is_match(&all_content) {
-                pattern_skills
-                    .entry(*name)
-                    .or_default()
-                    .push(&skill.skill_id);
-            }
+    for &(skill_id, summary) in items {
+        for pattern_name in &summary.suspicious_patterns {
+            pattern_skills
+                .entry(pattern_name.as_str())
+                .or_default()
+                .push(skill_id);
         }
     }
 
@@ -456,40 +624,40 @@ fn detect_shared_patterns(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding>
 
 // ── 公共接口 ──
 
-/// 对一组 Skill 执行跨 Skill 协同攻击检测
-pub fn analyze_skill_set(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
-    if skills.len() < 2 {
-        return Vec::new(); // 至少需要 2 个 Skill
+/// 对一组轻量摘要执行跨 Skill 协同攻击检测（零磁盘内容读取）
+pub fn analyze_summaries(items: &[(&str, &CrossSkillSummary)]) -> Vec<CrossSkillFinding> {
+    if items.len() < 2 {
+        return Vec::new();
     }
 
     let mut findings = Vec::new();
-    findings.extend(detect_data_relay(skills));
-    findings.extend(detect_shared_urls(skills));
-    findings.extend(detect_complementary_triggers(skills));
-    findings.extend(detect_shared_patterns(skills));
+    findings.extend(detect_data_relay_summaries(items));
+    findings.extend(detect_shared_urls_summaries(items));
+    findings.extend(detect_complementary_triggers_summaries(items));
+    findings.extend(detect_shared_patterns_summaries(items));
     findings.sort_by(|a, b| {
         (&a.finding.rule_id, &a.finding.id).cmp(&(&b.finding.rule_id, &b.finding.id))
     });
     findings
 }
 
-// ── 辅助函数 ──
-
-fn get_skill_content(skill: &SkillScanContext) -> String {
-    let mut content = skill.description.clone();
-    for file_content in skill.file_contents.values() {
-        content.push('\n');
-        content.push_str(file_content);
+/// 对一组 Skill 执行跨 Skill 协同攻击检测
+pub fn analyze_skill_set(skills: &[SkillScanContext]) -> Vec<CrossSkillFinding> {
+    if skills.len() < 2 {
+        return Vec::new(); // 至少需要 2 个 Skill
     }
-    content
+    let summaries: Vec<(&str, CrossSkillSummary)> = skills
+        .iter()
+        .map(|s| (s.skill_id.as_str(), extract_summary_from_context(s)))
+        .collect();
+    let refs: Vec<(&str, &CrossSkillSummary)> = summaries
+        .iter()
+        .map(|(id, summary)| (*id, summary))
+        .collect();
+    analyze_summaries(&refs)
 }
 
-fn extract_urls(text: &str) -> Vec<String> {
-    RE_URL
-        .find_iter(text)
-        .map(|m| m.as_str().to_string())
-        .collect()
-}
+// ── 辅助函数 ──
 
 fn extract_domain(url: &str) -> Option<String> {
     RE_DOMAIN

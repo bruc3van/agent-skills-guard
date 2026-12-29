@@ -69,10 +69,6 @@
     "TASK_JOIN_ERROR": "内部任务执行错误",
     "CLI_COMMAND_FAILED": "命令执行失败"
   },
-  "header": {
-    "title": "智能体技能管家",
-    "subtitle": "一站式技能安全管理"
-  },
   "nav": {
     "overview": "概览",
     "marketplace": "市场",
@@ -82,7 +78,11 @@
     "settings": "设置"
   },
   "sidebar": {
-    "busy": "后台操作进行中"
+    "busy": "后台操作进行中",
+    "tasksRunning": "{{count}} 个后台任务运行中",
+    "tasksCompleted": "已完成 {{count}} 项任务",
+    "clearTasks": "清除已完成",
+    "tasksFailed": "{{count}} 项后台任务失败"
   },
   "market": {
     "search": "搜索技能/插件...",
@@ -105,6 +105,10 @@
       "all": "全部 ({{count}})",
       "skills": "技能 ({{count}})",
       "plugins": "插件 ({{count}})"
+    },
+    "views": {
+      "browse": "浏览市场",
+      "sources": "仓库源管理"
     }
   },
   "installed": {
@@ -137,6 +141,7 @@
     "empty": {
       "all": "暂无已安装内容",
       "noResults": "没有找到包含\"{{query}}\"的内容",
+      "noItemsInFilter": "当前筛选条件下没有内容",
       "noUpdates": "当前筛选条件下没有可更新内容",
       "clearFilters": "清除筛选"
     },
@@ -167,18 +172,15 @@
       "removeMarketplace": "正在移除市场：{{name}}"
     }
   },
-  "footer": {
-    "version": "版本",
-    "status": "系统状态：",
-    "operational": "运行中"
-  },
   "common": {
     "delete": "删除",
     "cancel": "取消",
     "confirm": "确认",
     "local": "本地",
     "unknown": "未知",
-    "pageLoading": "加载中..."
+    "pageLoading": "加载中...",
+    "selectOption": "选择选项",
+    "close": "关闭"
   },
   "error_boundary": {
     "title": "出现了一些问题",
@@ -186,18 +188,9 @@
     "details": "错误详情",
     "retry": "重试"
   },
-  "scan": {
-    "initializing": "初始化技能扫描器...",
-    "complete": "扫描完成：{{count}} 个技能已检测",
-    "noSkills": "扫描完成：未发现本地技能",
-    "error": "扫描错误：初始化失败"
-  },
   "skills": {
-    "title": "技能数据库",
-    "totalEntries": "总条目数",
     "all": "全部",
     "installed": "已安装",
-    "available": "可用",
     "loading": "加载数据中",
     "install": "安装",
     "installToOther": "新增",
@@ -207,68 +200,22 @@
       "unknown": "未知来源"
     },
     "uninstallAll": "全部",
-    "uninstallPath": "卸载此路径",
     "installing": "安装中",
     "uninstalling": "卸载中",
     "scanning": "扫描中",
-    "delete": "删除",
     "update": "更新",
-    "deleting": "删除中",
-    "deleteRecord": "删除记录",
     "installedPaths": "安装位置",
-    "openFolder": "打开文件夹",
     "empty": "[ 空 ]",
-    "noSkillsFound": "未发现技能",
-    "navigateToRepo": "前往仓库页面以扫描仓库",
     "noDescription": "[未提供描述]",
     "repo": "仓库：",
     "path": "路径：",
-    "collapseDetails": "收起详情",
-    "expandDetails": "展开详情",
-    "fullRepository": "完整仓库",
-    "version": "版本",
-    "author": "作者",
-    "localPath": "本地路径",
-    "securityAnalysis": "安全分析：",
     "securityScore": "安全评分：",
-    "score": "评分",
-    "secure": "安全",
-    "lowRisk": "低风险",
-    "medRisk": "中风险",
-    "highRisk": "高风险",
-    "notScanned": "未扫描",
     "badge": "技能",
-    "viewSecurityReport": "在概览页面查看完整安全报告",
-    "safe": "[安全]",
-    "lowRiskLabel": "[低风险]",
-    "mediumRiskLabel": "[中等风险]",
-    "highRiskInstallNotRecommended": "[高风险 - 不建议安装]",
-    "securityIssuesDetected": "检测到安全问题：",
-    "installedAt": "安装时间",
-    "securityWarning": "安全警告",
-    "highRiskSkillDetected": "检测到高风险技能",
-    "criticalRisk": "[严重风险]",
-    "elevatedRisk": "[风险升高]",
-    "detectedIssues": "检测到的问题：",
-    "moreIssues": "更多问题",
-    "installWarning": "安装此技能可能会危及系统安全。请在继续之前验证源的真实性。",
-    "abort": "中止",
     "cancel": "取消",
-    "proceedAnyway": "仍然继续",
     "marketplace": {
-      "found": "找到 {{count}} 个技能",
       "search": "搜索技能...",
-      "hideInstalled": "隐藏已安装",
-      "clearFilters": "清除筛选",
-      "noResults": "没有找到包含\"{{query}}\"的技能",
-      "noSkillsInFilter": "当前筛选条件下没有技能",
-      "noSkillsYet": "技能市场暂无内容",
-      "scanningRepositories": "正在后台扫描仓库，请稍候...",
-      "goToRepositories": "前往仓库页面",
       "localRepo": "本地",
-      "allRepos": "全部",
       "allSources": "全部来源",
-      "allTypes": "全部类型",
       "install": {
         "scanResult": "安全扫描结果",
         "preparingInstall": "准备安装",
@@ -289,17 +236,12 @@
         "partialScanTitle": "部分内容未完成安全扫描",
         "partialScanDescription": "以下文件未被完整扫描。若确认来源可信，可以谨慎继续安装或更新，但仍建议优先清理这些文件后再试。",
         "partialScanUnknown": "扫描过程中存在被截断或跳过的文件",
-        "preparationFailed": "安装准备失败"
+        "syncToOtherTools": "同时同步到其他编程工具（可选）"
       }
     },
     "installedPage": {
-      "count": "已安装 {{count}} 个技能",
       "search": "搜索已安装的技能...",
-      "clearSearch": "清除搜索",
-      "noResults": "没有找到包含\"{{query}}\"的技能",
       "empty": "还没有安装任何技能",
-      "scanLocal": "刷新",
-      "scanning": "刷新中...",
       "scanCompleted": "刷新完成，发现 {{count}} 个技能",
       "scanFailed": "刷新失败：{{error}}",
       "checkUpdates": "检查更新",
@@ -307,7 +249,6 @@
       "updatesFound": "发现 {{count}} 个可用更新",
       "noUpdates": "所有技能都是最新版本",
       "checkUpdatesFailed": "检查更新失败：{{error}}",
-      "updateAvailable": "有更新",
       "preparingUpdate": "准备更新",
       "securityChecking": "安全检查中",
       "applyingUpdate": "正在更新",
@@ -340,21 +281,16 @@
     "folder": {
       "opened": "已打开文件夹",
       "openFailed": "打开文件夹失败：{{error}}",
-      "notFound": "无法找到{{target}}路径",
       "skillPathNotFound": "无法找到技能路径",
       "pluginPathNotFound": "无法找到插件路径"
     },
     "pathSelection": {
       "selectPath": "选择安装路径",
-      "selectInstallPath": "选择安装位置",
-      "selectPathDescription": "请选择 {{skillName}} 的安装位置",
       "userDirectory": "用户目录（默认）",
       "recentPaths": "最近使用",
       "recent": "最近",
       "customPath": "选择自定义路径...",
-      "selecting": "选择中...",
-      "confirm": "确认安装",
-      "cancel": "取消"
+      "selecting": "选择中..."
     },
     "toast": {
       "installed": "[成功] 技能已安装",
@@ -362,35 +298,23 @@
       "installFailed": "[错误] 安装失败",
       "uninstalled": "[成功] 技能已卸载",
       "uninstallFailed": "[错误] 卸载失败",
-      "deleted": "[成功] 记录已删除",
-      "deleteFailed": "[错误] 删除失败",
       "updateSuccess": "[成功] 技能已更新",
       "updateFailed": "[错误] 更新失败"
     }
   },
   "plugins": {
-    "title": "插件市场",
-    "loading": "加载插件中...",
     "search": "搜索插件...",
-    "hideInstalled": "隐藏已安装",
-    "clearFilters": "清除筛选",
-    "noPlugins": "暂无插件",
-    "installed": "已安装",
     "unsupported": "需要手动安装",
     "install": "安装",
     "installing": "安装中",
     "uninstall": "卸载",
     "uninstalling": "卸载中",
     "badge": "插件",
-    "scanning": "扫描中",
     "noDescription": "暂无描述",
     "marketplace": "市场",
     "repo": "仓库:",
-    "version": "版本",
-    "installedVersion": "已安装版本",
     "updates": {
       "check": "检查更新",
-      "checking": "检查更新中...",
       "checked": "检查更新完成（{{count}} 个可更新）",
       "checkFailed": "检查更新失败：{{error}}",
       "available": "可更新 {{version}}",
@@ -404,7 +328,6 @@
     "marketplaces": {
       "updates": {
         "check": "检查更新",
-        "checking": "检查更新中...",
         "checked": "检查更新完成（{{count}} 个可更新）",
         "checkFailed": "检查更新失败：{{error}}",
         "available": "可更新 {{version}}",
@@ -414,20 +337,6 @@
         "updateFailed": "市场更新失败",
         "updateFailedWithError": "市场更新失败：{{error}}"
       }
-    },
-    "installDialog": {
-      "scanResult": "安全扫描结果",
-      "preparingInstall": "准备安装",
-      "securityScore": "安全评分",
-      "issuesDetected": "发现问题",
-      "critical": "严重",
-      "highRisk": "高风险",
-      "mediumRisk": "中风险",
-      "cancel": "取消",
-      "confirmInstall": "确认安装",
-      "installAnyway": "仍然安装",
-      "warningTitle": "强烈不建议安装该插件！",
-      "warningMessage": "检测到严重安全风险，可能危害系统或数据。"
     },
     "scanPrompt": {
       "title": "安装完成，开始安全扫描？",
@@ -456,9 +365,7 @@
     "confirmRemoveMessage": "确定要移除市场 \"{{name}}\" 吗？已安装的插件将被卸载（共 {{count}} 个）。",
     "toast": {
       "installed": "插件安装成功",
-      "scanHint": "安装完成，可在「概览」页进行安全扫描",
       "installFailed": "插件安装失败",
-      "scanFailed": "扫描失败",
       "uninstalled": "插件卸载成功",
       "uninstallFailed": "插件卸载失败",
       "marketplaceRemoved": "市场移除成功（已删除 {{count}} 个插件）",
@@ -476,16 +383,7 @@
       "addFeatured": "正在添加精选市场...",
       "addRepository": "正在添加仓库...",
       "prepareSkill": "正在准备安装技能：{{name}}",
-      "installSkill": "正在安装技能：{{name}}",
-      "refreshingFeaturedMarketplaces": "正在刷新精选市场...",
-      "refreshingFeaturedRepositories": "正在刷新精选仓库...",
-      "refreshingRepositoryCache": "正在刷新仓库缓存...",
-      "scanningRepository": "正在扫描仓库...",
-      "deletingRepository": "正在删除仓库...",
-      "addingFeaturedMarketplace": "正在添加精选市场...",
-      "addingRepository": "正在添加仓库...",
-      "preparingInstall": "正在准备安装技能...",
-      "installingSkill": "正在安装技能..."
+      "installSkill": "正在安装技能：{{name}}"
     },
     "tabs": {
       "featuredMarketplaces": "精选市场",
@@ -510,7 +408,6 @@
     "confirmAdd": "确认添加",
     "adding": "添加中...",
     "loading": "加载仓库中...",
-    "enabled": "已启用",
     "url": "链接：",
     "lastScan": "上次扫描：",
     "scan": "一键扫描",
@@ -527,19 +424,12 @@
       "statusCached": "已缓存",
       "statusUncached": "未缓存",
       "refresh": "刷新缓存",
-      "refreshing": "刷新中",
-      "refreshTooltip": "刷新缓存（重新下载）",
       "clear": "清理缓存",
-      "clearTooltip": "清理本地缓存",
-      "confirmClear": "确定要清理此仓库的缓存吗？下次扫描将重新下载。",
-      "confirmRefresh": "确定要刷新缓存吗？将重新下载最新版本的仓库内容。",
       "cleared": "缓存已清理",
       "refreshed": "缓存已刷新，发现 {{count}} 个skills",
-      "clearFailed": "清理失败: {{error}}",
       "refreshFailed": "刷新失败: {{error}}",
       "clearAll": "清除缓存",
       "clearing": "清除中",
-      "confirmClearAll": "确定要清除所有仓库的缓存吗？这将删除所有已缓存的仓库文件，但会保留仓库记录。",
       "clearedAll": "成功清除 {{cleared}} 个缓存，失败 {{failed}} 个，释放空间 {{size}}",
       "clearAllFailed": "清除所有缓存失败: {{error}}"
     },
@@ -575,26 +465,12 @@
       "viewMarketplace": "前往"
     }
   },
-  "language": {
-    "zh": "中",
-    "en": "EN",
-    "switchTitle": "切换语言"
-  },
   "security": {
-    "dashboard": {
-      "title": "安全扫描仪表盘",
-      "scanButton": "一键扫描",
-      "scanning": "正在扫描",
-      "loading": "加载中...",
-      "noResults": "暂无扫描结果，点击「扫描所有 Skills」开始",
-      "resultsCount": "已扫描 Skills",
-      "scanSuccess": "成功扫描 {{count}} 个 Skills",
-      "scanError": "扫描失败，请重试"
+    "kinds": {
+      "security": "安全风险",
+      "auditability": "可审计性",
+      "structure": "结构合规"
     },
-    "filterByLevel": "风险等级",
-    "sortBy": "排序",
-    "search": "搜索 Skills...",
-    "noResults": "未找到扫描结果",
     "levels": {
       "all": "全部",
       "critical": "严重",
@@ -602,20 +478,6 @@
       "medium": "中风险",
       "low": "低风险",
       "safe": "安全"
-    },
-    "sort": {
-      "score": "按评分",
-      "name": "按名称",
-      "time": "按扫描时间"
-    },
-    "table": {
-      "skillName": "Skill 名称",
-      "score": "安全评分",
-      "level": "风险等级",
-      "issues": "问题数量",
-      "lastScan": "最后扫描",
-      "actions": "操作",
-      "viewDetails": "查看详情"
     },
     "detail": {
       "scanTime": "扫描时间",
@@ -646,11 +508,8 @@
   },
   "overview": {
     "title": "系统概览",
-    "subtitle": "安全管理 {{count}} 个技能",
+    "rescan": "重新扫描",
     "section": {
-      "statistics": "统计数据",
-      "scanStatus": "扫描状态",
-      "riskDistribution": "风险分布",
       "issueDetails": "问题详情"
     },
     "statistics": {
@@ -662,14 +521,10 @@
     },
     "scanStatus": {
       "lastScan": "最近扫描",
-      "scanned": "已扫描",
-      "of": "/",
-      "skills": "个技能",
       "items": "个技能插件",
       "files": "个文件",
       "scanAll": "一键扫描",
       "scanContinue": "继续扫描",
-      "preparing": "准备扫描（统计文件中）",
       "scanning": "正在扫描",
       "scanningWithProgress": "正在扫描{{scanned}}/{{total}}{{label}}...",
       "completed": "扫描完成，发现 {{count}} 个问题",
@@ -677,9 +532,7 @@
       "never": "从未扫描"
     },
     "scan": {
-      "localSkillsFound": "发现 {{count}} 个本地技能",
       "localSkillsFailed": "扫描本地技能失败：{{error}}",
-      "completed": "安全扫描完成，已扫描 {{count}} 个技能",
       "partialCompleted": "扫描部分完成：已扫描 {{scannedCount}} 个技能、{{scannedPluginsCount}} 个插件，另有 {{failedSkillsCount}} 个技能、{{failedPluginsCount}} 个插件失败",
       "failed": "安全扫描失败：{{error}}",
       "allCompleted": "扫描完成：发现 {{localCount}} 个技能， {{pluginCount}} 个插件，安全扫描 {{scannedCount}} 个技能， {{scannedPluginsCount}} 个插件"
@@ -700,23 +553,15 @@
       "showing": " {{count}} 个技能",
       "found": "发现 {{count}} 个问题：{{breakdown}}",
       "clearFilters": "清除筛选",
-      "viewDetails": "查看详情",
       "viewFullReport": "查看完整报告",
       "noIssues": "太棒了！所有技能都很安全",
       "skillSafe": "这个技能很安全",
-      "noCriticalIssues": "太好了！没有严重风险的技能",
-      "noHighRiskIssues": "太好了！没有高风险的技能",
-      "noMediumIssues": "很好！没有中风险的技能",
       "noSevereIssues": "太好了！没有严重风险的技能",
       "noMidHighIssues": "很好！没有中高风险的技能",
       "noSafeSkills": "暂无安全或低风险的技能",
-      "lastScanned": "最近扫描：{{time}}",
       "openDirectory": "打开目录",
       "uninstall": "卸载",
-      "confirmUninstall": "确定要卸载此技能吗？",
       "issueCount": "{{count}} 个{{level}}风险",
-      "expand": "展开",
-      "collapse": "收起",
       "lineNumber": "(行 {{line}})"
     }
   },
@@ -751,9 +596,7 @@
     }
   },
   "settings": {
-    "title": "应用设置",
     "language": {
-      "title": "语言设置",
       "label": "界面语言",
       "description": "切换应用界面显示语言，立即生效。"
     },
@@ -764,7 +607,6 @@
       "updates": "检查更新"
     },
     "reset": {
-      "title": "重置",
       "label": "重置本地数据",
       "description": "将清除应用配置、缓存与本地数据库（不会删除已安装插件/技能）。",
       "button": "重置",
@@ -780,22 +622,18 @@
       "title": "偏好设置",
       "scanPrompt": {
         "title": "安装后弹窗提示一键扫描",
-        "description": "插件扫描采取后置逻辑，安装完成后弹窗引导前往「概览」页手动执行扫描。",
-        "enabled": "已开启",
-        "disabled": "已关闭"
+        "description": "插件扫描采取后置逻辑，安装完成后弹窗引导前往「概览」页手动执行扫描。"
       },
       "scanConcurrency": {
         "title": "安全扫描并发数",
         "description": "同时扫描的插件/技能数量（1-{{max}}，默认 {{default}}）。",
         "decrease": "减少并行数",
         "increase": "增加并行数"
-      },
-      "comingSoon": "更多设置项即将推出..."
+      }
     }
   },
   "localCli": {
     "title": "CLI 管理",
-    "subtitle": "已识别 {{total}} 个托管 CLI · {{updates}} 个可更新",
     "loading": "正在发现本地 CLI 工具...",
     "rescan": "重新扫描",
     "checkUpdates": "检查更新",
@@ -829,10 +667,12 @@
       "bulkUpdating": "更新中 {{done}}/{{total}}",
       "bulkAllSuccess": "一键更新完成：{{success}} 项已全部更新",
       "bulkSummary": "一键更新完成：成功 {{success}}，失败 {{failed}}",
-      "bulkFailedItems": "失败：{{names}}"
+      "bulkFailedItems": "失败：{{names}}",
+      "bulkErrorSummary": "以下 {{count}} 个工具更新失败"
     },
     "empty": {
       "noResults": "没有找到「{{query}}」相关的工具",
+      "noItemsInFilter": "当前筛选条件下没有工具",
       "noUpdates": "没有可更新的工具",
       "all": "暂未检测到本地 CLI 工具",
       "clearFilters": "清除筛选"
@@ -850,7 +690,9 @@
       "notChecked": "未检查",
       "bundledTools": "个附带工具",
       "checkAndUpdate": "检查并更新",
-      "checkFailed": "更新检查失败：{{error}}"
+      "checkFailed": "更新检查失败：{{error}}",
+      "retryUpdate": "重试更新",
+      "nativeSelfUpdateHint": "调用工具内置自更新命令"
     },
     "busy": {
       "updating": "正在更新 {{name}}...",
@@ -895,7 +737,9 @@
   },
   "install_path": {
     "custom_path_label": "自定义路径:",
-    "custom": "自定义"
+    "custom": "自定义",
+    "change_path": "更改路径",
+    "hide_options": "收起选项"
   },
   "installed_skills": {
     "all_tools": "全部工具",
@@ -910,6 +754,16 @@
     "sync_removed": "已移除同步",
     "sync_success": "同步成功",
     "operation_failed": "操作失败: {{error}}",
-    "project_install_paths": "项目安装路径 ({{count}})"
+    "project_install_paths": "项目安装路径 ({{count}})",
+    "select_mode": "多选",
+    "exit_select_mode": "退出多选",
+    "selected_count": "已选 {{count}} 项",
+    "select_all": "全选当前",
+    "clear_selection": "取消选择",
+    "bulk_uninstall": "批量卸载",
+    "bulk_sync_selected": "同步已选 {{count}} 个 Skill",
+    "bulk_uninstall_selected": "卸载已选 {{count}} 个 Skill",
+    "bulk_uninstall_title": "确认批量卸载 {{count}} 个 Skill？",
+    "bulk_uninstall_desc": "此操作将移除所选 {{count}} 个 Skill 的全部已安装副本与工具链接。"
   }
 }

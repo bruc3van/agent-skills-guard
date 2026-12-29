@@ -106,11 +106,6 @@
       0 8px 24px rgba(0, 0, 0, 0.06);
   }
 
-  /* 兼容旧类名 */
-  .macos-card {
-    @apply apple-card;
-  }
-
   .macos-window-frame {
     border-radius: var(--radius-lg);
   }
@@ -167,23 +162,6 @@
     @apply bg-secondary;
   }
 
-  /* 兼容旧类名 */
-  .macos-button {
-    @apply apple-button;
-  }
-  .macos-button-primary {
-    @apply apple-button-primary;
-  }
-  .macos-button-secondary {
-    @apply apple-button-secondary;
-  }
-  .macos-button-destructive {
-    @apply apple-button-destructive;
-  }
-  .macos-button-ghost {
-    @apply apple-button-ghost;
-  }
-
   /* Apple 风格输入框 */
   .apple-input {
     @apply h-10 px-4 rounded-xl text-sm bg-secondary border-0;
@@ -192,18 +170,10 @@
     @apply placeholder:text-muted-foreground;
   }
 
-  .macos-input {
-    @apply apple-input;
-  }
-
   /* Apple 风格分组标题 - 更大、更粗 */
   .apple-section-title {
     @apply text-[13px] font-semibold text-foreground mb-3;
     letter-spacing: -0.01em;
-  }
-
-  .macos-section-title {
-    @apply apple-section-title;
   }
 
   /* Apple 风格状态标签 - 药丸形状 */
@@ -229,17 +199,6 @@
     color: #d70015;
   }
 
-  /* 兼容旧类名 */
-  .status-safe {
-    @apply apple-badge-success;
-  }
-  .status-medium {
-    @apply apple-badge-warning;
-  }
-  .status-critical {
-    @apply apple-badge-danger;
-  }
-
   /* Apple 风格侧边栏导航 */
   .sidebar-item {
     @apply flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-medium;
@@ -257,20 +216,6 @@
 
   .sidebar-item-active:hover {
     @apply bg-primary text-white;
-  }
-
-  /* Apple 风格统计卡片 */
-  .apple-stat-card {
-    @apply apple-card p-6;
-  }
-
-  .apple-stat-value {
-    @apply text-4xl font-semibold tracking-tight;
-    letter-spacing: -0.02em;
-  }
-
-  .apple-stat-label {
-    @apply text-sm text-muted-foreground mt-1;
   }
 
   /* Apple 风格进度条 */
@@ -360,24 +305,6 @@
     box-shadow:
       0 0 0 1px rgba(255, 255, 255, 0.12) inset,
       0 2px 10px rgba(0, 0, 0, 0.12);
-  }
-
-  /* Apple 风格分割线 */
-  .apple-divider {
-    @apply h-px bg-border;
-  }
-
-  /* Apple 风格列表项 */
-  .apple-list-item {
-    @apply px-5 py-4 transition-colors duration-150;
-  }
-
-  .apple-list-item:hover {
-    @apply bg-secondary/50;
-  }
-
-  .apple-list-item:not(:last-child) {
-    @apply border-b border-border;
   }
 
   .apple-tooltip {

@@ -56,8 +56,10 @@ export const StatisticsCards = React.memo(function StatisticsCards({
           <div key={card.key} className="apple-card p-6 group">
             <div className="flex items-start justify-between">
               <div>
-                <div className="apple-stat-value text-foreground">{count}</div>
-                <div className="apple-stat-label">{t(`overview.statistics.${card.key}`)}</div>
+                <div className="text-4xl font-semibold tracking-tight text-foreground">{count}</div>
+                <div className="text-sm text-muted-foreground mt-1">
+                  {t(`overview.statistics.${card.key}`)}
+                </div>
               </div>
               <div
                 className={`w-11 h-11 rounded-2xl ${card.iconBg} flex items-center justify-center shadow-lg shadow-black/10 group-hover:scale-105 transition-transform duration-300`}

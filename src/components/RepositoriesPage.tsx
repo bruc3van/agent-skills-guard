@@ -5,6 +5,7 @@ import {
   useDeleteRepository,
   useScanRepository,
 } from "../hooks/useRepositories";
+import { SKILLS_CATALOG_QUERY_KEY } from "../hooks/useSkills";
 import {
   Search,
   Plus,
@@ -21,13 +22,10 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { appToast } from "../lib/toast";
-import { ApiError } from "../lib/api-error";
 import { FeaturedRepositories } from "./FeaturedRepositories";
 import type { FeaturedMarketplacesConfig, Skill } from "../types";
 import type { SecurityReport } from "../types/security";
 
-import { InstallPathSelector } from "./InstallPathSelector";
-import { addRecentInstallPath } from "@/lib/storage";
 import { formatAppDate, formatAppDateTime } from "@/lib/locale";
 import { PageBusyNotice } from "./ui/PageBusyNotice";
 import {
@@ -39,16 +37,12 @@ import {
   AlertDialogDescription,
   AlertDialogFooter,
 } from "./ui/alert-dialog";
-import { SkillSecurityDialog, SkillSecurityDialogConfirmButton } from "./ui/SkillSecurityDialog";
-import { getDefaultInstallTargetToolIds, useAgentTools } from "@/lib/agent-tools";
-import { pluginsCachedQueryKey } from "../hooks/usePlugins";
+import { pluginsCachedQueryKey, pluginsQueryKey } from "../hooks/usePlugins";
 import { REPOSITORIES_PAGE_STATUS_KEY } from "../hooks/useNavigationProtection";
-
-function isLinkCreationAllFailed(error: unknown): boolean {
-  if (error instanceof ApiError) return error.code === "LINK_CREATION_ALL_FAILED";
-  const message = error instanceof Error ? error.message : String(error);
-  return message.startsWith("LINK_CREATION_ALL_FAILED");
-}
+import { SegmentedTabBar } from "./ui/SegmentedTabBar";
+import { SkillInstallConfirmDialog } from "./SkillInstallConfirmDialog";
+import { useSkillInstallFlow } from "@/hooks/useSkillInstallFlow";
+import { useTaskQueue } from "@/contexts/TaskQueueContext";
 
 type RepositoriesPageStatus = {
   scanningRepoId: string | null;
@@ -106,7 +100,9 @@ function hasFeaturedMarketplacesChanged(
 }
 
 interface RepositoriesPageProps {
+  isActive?: boolean;
   onNavigateToMarket?: (options?: { marketplaceName?: string }) => void;
+  embedded?: boolean;
 }
 
 type RepositoryPreview = {
@@ -232,9 +228,17 @@ export function RepositoryPreviewDialog({
   );
 }
 
-export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) {
+export function RepositoriesPage({
+  isActive = true,
+  onNavigateToMarket,
+  embedded = false,
+}: RepositoriesPageProps) {
   const { t, i18n } = useTranslation();
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   const queryClient = useQueryClient();
+  const { startTask, finishTask, failTask } = useTaskQueue();
+  const { confirmSkillInstall } = useSkillInstallFlow();
   const { data: repositories, isLoading } = useRepositories();
   const addMutation = useAddRepository();
   const deleteMutation = useDeleteRepository();
@@ -290,11 +294,13 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
   const setPendingSkillInstall = (val: { skill: Skill; report: SecurityReport } | null) =>
     setPageStatus((prev) => ({ ...prev, pendingSkillInstall: val }));
   const prepareGenerationRef = useRef(0);
+  const cancelledSkillPrepareRef = useRef<number | null>(null);
 
   const { data: cacheStats } = useQuery({
     queryKey: ["cache-stats"],
     queryFn: api.getCacheStats,
-    refetchInterval: 30000,
+    enabled: activeTab === "my",
+    staleTime: 60_000,
   });
 
   const refreshFeaturedMutation = useMutation({
@@ -330,7 +336,7 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
       if (hasFeaturedMarketplacesChanged(previousConfig, data)) {
         try {
           const plugins = await api.syncFeaturedMarketplacePlugins(i18n.language);
-          queryClient.setQueryData(["plugins", i18n.language], plugins);
+          queryClient.setQueryData(pluginsQueryKey(i18n.language), plugins);
           queryClient.setQueryData(pluginsCachedQueryKey(i18n.language), plugins);
         } catch (error) {
           console.debug("Failed to refresh plugins after featured marketplaces update:", error);
@@ -347,11 +353,26 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
   });
 
   const refreshCacheMutation = useMutation({
-    mutationFn: api.refreshRepositoryCache,
+    mutationFn: async (repoId: string) => {
+      const repo = repositories?.find((r) => r.id === repoId);
+      const taskId = startTask(
+        t("repositories.busy.refreshRepository", { name: repo?.name ?? repoId })
+      );
+      try {
+        const skills = await api.refreshRepositoryCache(repoId);
+        finishTask(taskId, t("repositories.cache.refreshed", { count: skills.length }));
+        return skills;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failTask(taskId, msg);
+        throw err;
+      }
+    },
     onSuccess: (skills) => {
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
-      queryClient.invalidateQueries({ queryKey: ["skills"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
+      queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
       queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["cache-stats"], exact: true });
       appToast.success(t("repositories.cache.refreshed", { count: skills.length }));
     },
     onError: (error: any) => {
@@ -362,8 +383,8 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
   const clearAllCachesMutation = useMutation({
     mutationFn: api.clearAllRepositoryCaches,
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
-      queryClient.invalidateQueries({ queryKey: ["cache-stats"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
+      queryClient.invalidateQueries({ queryKey: ["cache-stats"], exact: true });
       appToast.success(
         t("repositories.cache.clearedAll", {
           cleared: result.clearedCount,
@@ -412,6 +433,9 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
         (skill) => skill.repository_url === repoUrl && skill.repository_owner !== "local"
       );
       setPreview({ repoName, repoUrl, skills: repoSkills });
+      if (!isActiveRef.current) {
+        appToast.info(t("repositories.preview.title", { name: repoName }));
+      }
     } catch (error: any) {
       appToast.error(
         t("repositories.preview.loadFailed", { error: error?.message || String(error) })
@@ -430,6 +454,9 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
         return;
       }
       setPendingSkillInstall({ skill, report });
+      if (!isActiveRef.current) {
+        appToast.info(t("skills.marketplace.install.scanResult"));
+      }
     } catch (error: any) {
       if (prepareGenerationRef.current !== requestId) return;
       appToast.error(`${t("skills.toast.installFailed")}: ${error.message || error}`);
@@ -564,7 +591,9 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
       {/* Header */}
       <div className="flex justify-between items-center">
         <div>
-          <h1 className="text-headline text-foreground">{t("repositories.title")}</h1>
+          {!embedded && (
+            <h1 className="text-headline text-foreground">{t("repositories.title")}</h1>
+          )}
         </div>
         {activeTab === "my" ? (
           <button
@@ -622,29 +651,27 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
         )}
       </div>
 
-      <div className="flex items-center gap-2">
-        <RepositoriesTabButton
-          active={activeTab === "featuredMarketplaces"}
-          onClick={() => {
-            setActiveTab("featuredMarketplaces");
-            setShowAddForm(false);
-          }}
-          label={t("repositories.tabs.featuredMarketplaces")}
-        />
-        <RepositoriesTabButton
-          active={activeTab === "featured"}
-          onClick={() => {
-            setActiveTab("featured");
-            setShowAddForm(false);
-          }}
-          label={t("repositories.tabs.featured")}
-        />
-        <RepositoriesTabButton
-          active={activeTab === "my"}
-          onClick={() => setActiveTab("my")}
-          label={t("repositories.tabs.my", { count: repositories?.length ?? 0 })}
-        />
-      </div>
+      <SegmentedTabBar
+        value={activeTab}
+        onChange={(next) => {
+          setActiveTab(next);
+          if (next !== "my") setShowAddForm(false);
+        }}
+        items={[
+          {
+            value: "featuredMarketplaces",
+            label: t("repositories.tabs.featuredMarketplaces"),
+          },
+          {
+            value: "featured",
+            label: t("repositories.tabs.featured"),
+          },
+          {
+            value: "my",
+            label: t("repositories.tabs.my", { count: repositories?.length ?? 0 }),
+          },
+        ]}
+      />
 
       {pageBusyMessage && <PageBusyNotice message={pageBusyMessage} />}
 
@@ -726,7 +753,7 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
                               })
                             }
                             disabled={!onNavigateToMarket}
-                            className="self-end sm:self-auto sm:ml-4 text-xs flex items-center gap-1.5 disabled:opacity-50 macos-button-primary"
+                            className="self-end sm:self-auto sm:ml-4 text-xs flex items-center gap-1.5 disabled:opacity-50 apple-button-primary"
                           >
                             {t("repositories.featuredMarketplaces.viewMarketplace")}
                           </button>
@@ -950,17 +977,8 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
                           if (repo.cache_path) {
                             setRefreshingRepoId(repo.id);
                             refreshCacheMutation.mutate(repo.id, {
-                              onSuccess: (skills) => {
+                              onSettled: () => {
                                 setRefreshingRepoId(null);
-                                appToast.success(
-                                  t("repositories.toast.foundSkills", { count: skills.length })
-                                );
-                              },
-                              onError: (error: any) => {
-                                setRefreshingRepoId(null);
-                                appToast.error(
-                                  `${t("repositories.toast.scanError")}${getErrorMessage(error)}`
-                                );
                               },
                             });
                           } else {
@@ -1080,7 +1098,7 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
         ))}
 
       <RepositoryPreviewDialog
-        preview={preview}
+        preview={isActive ? preview : null}
         preparingSkillId={preparingSkillId}
         installingSkillId={installingSkillId}
         onClose={() => setPreview(null)}
@@ -1091,10 +1109,14 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
       />
 
       <SkillInstallConfirmDialog
-        open={pendingSkillInstall !== null}
+        open={isActive && pendingSkillInstall !== null}
         report={pendingSkillInstall?.report || null}
         skillName={pendingSkillInstall?.skill.name || ""}
+        contentClassName="max-w-2xl max-h-[80vh]"
         onClose={() => {
+          const currentGen = prepareGenerationRef.current;
+          if (cancelledSkillPrepareRef.current === currentGen) return;
+          cancelledSkillPrepareRef.current = currentGen;
           prepareGenerationRef.current += 1;
           const skillId = pendingSkillInstall?.skill.id;
           const shouldCancel = skillId && installingSkillId !== skillId;
@@ -1106,195 +1128,34 @@ export function RepositoriesPage({ onNavigateToMarket }: RepositoriesPageProps) 
         }}
         onConfirm={async (selectedPath, targetTools) => {
           if (!pendingSkillInstall) return;
-          const skillId = pendingSkillInstall.skill.id;
+          const { skill, report } = pendingSkillInstall;
           prepareGenerationRef.current += 1;
-          setInstallingSkillId(skillId);
+          setInstallingSkillId(skill.id);
           setPendingSkillInstall(null);
           try {
-            await api.confirmSkillInstallation(
-              skillId,
+            await confirmSkillInstall({
+              skillId: skill.id,
+              report,
               selectedPath,
-              Boolean(
-                pendingSkillInstall.report?.partial_scan ||
-                pendingSkillInstall.report?.skipped_files?.length
-              ),
-              targetTools
-            );
-            addRecentInstallPath(selectedPath);
-            await queryClient.refetchQueries({ queryKey: ["skills"] });
-            await queryClient.refetchQueries({ queryKey: ["skills", "installed"] });
-            await queryClient.refetchQueries({ queryKey: ["scanResults"] });
-            setPreview((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                skills: prev.skills.map((skill) =>
-                  skill.id === skillId ? { ...skill, installed: true } : skill
-                ),
-              };
+              targetTools,
+              onInstalled: () => {
+                setPreview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        skills: prev.skills.map((item) =>
+                          item.id === skill.id ? { ...item, installed: true } : item
+                        ),
+                      }
+                    : prev
+                );
+              },
             });
-            appToast.success(t("skills.toast.installed"));
-          } catch (error: any) {
-            const message = error?.message || String(error);
-            if (isLinkCreationAllFailed(error)) {
-              addRecentInstallPath(selectedPath);
-              await queryClient.refetchQueries({ queryKey: ["skills"] });
-              await queryClient.refetchQueries({ queryKey: ["skills", "installed"] });
-              await queryClient.refetchQueries({ queryKey: ["scanResults"] });
-              setPreview((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
-                  skills: prev.skills.map((skill) =>
-                    skill.id === skillId ? { ...skill, installed: true } : skill
-                  ),
-                };
-              });
-              appToast.warning(
-                `${t("skills.toast.installedWithSyncWarning")}: ${message}`
-              );
-            } else {
-              appToast.error(`${t("skills.toast.installFailed")}: ${message}`);
-            }
           } finally {
             setInstallingSkillId(null);
           }
         }}
       />
     </div>
-  );
-}
-
-function RepositoriesTabButton({
-  active,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`h-9 px-4 rounded-lg text-sm transition-colors border ${
-        active
-          ? "bg-primary text-primary-foreground border-primary"
-          : "bg-card text-muted-foreground border-border hover:text-foreground hover:border-primary/40"
-      }`}
-    >
-      {label}
-    </button>
-  );
-}
-
-function SkillInstallConfirmDialog({
-  open,
-  report,
-  skillName,
-  onClose,
-  onConfirm,
-}: {
-  open: boolean;
-  report: SecurityReport | null;
-  skillName: string;
-  onClose: () => void;
-  onConfirm: (selectedPath: string, targetTools: string[]) => void;
-}) {
-  const { t } = useTranslation();
-  const [selectedPath, setSelectedPath] = useState<string>("");
-  const { data: agentTools = [] } = useAgentTools();
-  const [selectedTools, setSelectedTools] = useState<Set<string>>(() => new Set());
-
-  useEffect(() => {
-    if (!open) {
-      setSelectedPath("");
-    } else {
-      const defaults = getDefaultInstallTargetToolIds(agentTools);
-      setSelectedTools(new Set(defaults));
-    }
-  }, [open, agentTools]);
-
-  function toggleTool(id: string) {
-    setSelectedTools((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  const confirmTone = !report
-    ? "primary"
-    : report.score < 50 || report.blocked
-      ? "destructive"
-      : report.partial_scan || report.score < 70
-        ? "warning"
-        : "success";
-
-  return (
-    <SkillSecurityDialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-      title={t("skills.marketplace.install.scanResult")}
-      skillName={skillName}
-      preparingLabel={t("skills.marketplace.install.preparingInstall")}
-      report={report}
-      issuePreviewCount={3}
-      contentClassName="max-w-2xl max-h-[80vh]"
-      extraContent={
-        <div className="border-t border-border py-4 space-y-4">
-          <InstallPathSelector onSelect={setSelectedPath} />
-          {agentTools.filter((t) => t.id !== "agents").length > 0 && (
-            <div>
-              <p className="text-xs text-muted-foreground mb-2 font-medium">
-                同时同步到其他编程工具（可选）
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {agentTools
-                  .filter((t) => t.id !== "agents")
-                  .map((tool) => (
-                    <label
-                      key={tool.id}
-                      className="flex items-center gap-1.5 text-xs cursor-pointer select-none"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedTools.has(tool.id)}
-                        onChange={() => toggleTool(tool.id)}
-                        className="accent-primary"
-                      />
-                      {tool.label}
-                    </label>
-                  ))}
-              </div>
-            </div>
-          )}
-        </div>
-      }
-      footer={
-        <>
-          <AlertDialogCancel onClick={onClose}>
-            {t("skills.marketplace.install.cancel")}
-          </AlertDialogCancel>
-          <SkillSecurityDialogConfirmButton
-            onClick={() => onConfirm(selectedPath, Array.from(selectedTools))}
-            disabled={!selectedPath}
-            loadingLabel={t("skills.installing")}
-            label={
-              report?.partial_scan
-                ? t("skills.marketplace.install.installCautiously")
-                : report && (report.score < 50 || report.blocked)
-                  ? t("skills.marketplace.install.installAnyway")
-                  : t("skills.marketplace.install.confirmInstall")
-            }
-            tone={confirmTone}
-          />
-        </>
-      }
-    />
   );
 }

@@ -10,11 +10,11 @@ type UsePluginsOptions = {
 };
 
 export function pluginsQueryKey(lang: string) {
-  return ["plugins", lang] as const;
+  return ["plugins", "runtime", lang] as const;
 }
 
 export function pluginsCachedQueryKey(lang: string) {
-  return ["plugins", lang, "cached"] as const;
+  return ["plugins", "cached", lang] as const;
 }
 
 export function usePlugins(options: UsePluginsOptions = {}) {
@@ -65,9 +65,10 @@ export function useUninstallPlugin() {
         });
       }
       queryClient.invalidateQueries({ queryKey: ["plugins"], refetchType: "active" });
+      queryClient.invalidateQueries({ queryKey: ["scanResults"], exact: true });
     },
     onError: (error: Error) => {
-      console.error('Uninstall plugin failed:', error);
+      console.error("Uninstall plugin failed:", error);
       appToast.error(error.message);
     },
   });
@@ -86,11 +87,11 @@ export function useRemoveMarketplace() {
     }) => api.removeMarketplace(marketplaceName, marketplaceRepo),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["plugins"] });
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
-      queryClient.invalidateQueries({ queryKey: ["claudeMarketplaces"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
+      queryClient.invalidateQueries({ queryKey: ["claudeMarketplaces"], exact: true });
     },
     onError: (error: Error) => {
-      console.error('Remove marketplace failed:', error);
+      console.error("Remove marketplace failed:", error);
       appToast.error(error.message);
     },
   });

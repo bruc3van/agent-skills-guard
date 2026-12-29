@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   RefreshCw,
@@ -9,6 +9,8 @@ import {
   Package,
   Trash2,
   FolderOpen,
+  AlertCircle,
+  X,
 } from "lucide-react";
 import {
   useLocalCliTools,
@@ -18,7 +20,7 @@ import {
   useUninstallLocalCliTool,
   LOCAL_CLI_QUERY_KEY,
 } from "../hooks/useLocalCli";
-import { canNativeSelfUpdate, managerLabel } from "../lib/local-cli";
+import { canAutoUpdate, canNativeSelfUpdate, managerLabel } from "../lib/local-cli";
 import { useTranslation } from "react-i18next";
 import { PageBusyNotice } from "./ui/PageBusyNotice";
 import type { LocalCliTool } from "../types";
@@ -26,6 +28,11 @@ import { api } from "../lib/api";
 import { appToast } from "../lib/toast";
 import { formatFailurePreview } from "../lib/utils";
 import { SkillUninstallConfirmDialog } from "./SkillUninstallConfirmDialog";
+import { SegmentedTabBar } from "./ui/SegmentedTabBar";
+import { CardGridSkeleton } from "./ui/CardGridSkeleton";
+import { VirtualizedCardGrid } from "./ui/VirtualizedCardGrid";
+import { useTaskQueue } from "@/contexts/TaskQueueContext";
+import { nextHeaderCollapsedState } from "@/lib/scroll";
 
 type ManagerTab = "all" | string;
 
@@ -47,7 +54,9 @@ export function LocalCliPage() {
     variables: uninstallingTool,
   } = useUninstallLocalCliTool();
   const queryClient = useQueryClient();
+  const { startTask, updateTask, finishTask, failTask } = useTaskQueue();
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   const [activeTab, setActiveTab] = useState<ManagerTab>("all");
   const [showUpdatesOnly, setShowUpdatesOnly] = useState(false);
   const [isHeaderCollapsed, setIsHeaderCollapsed] = useState(false);
@@ -57,6 +66,15 @@ export function LocalCliPage() {
     done: number;
     total: number;
   } | null>(null);
+  const [bulkFailures, setBulkFailures] = useState<
+    Array<{ id: string; detectedPath: string; error: string }>
+  >([]);
+
+  useEffect(() => {
+    if (listContainerRef.current) {
+      listContainerRef.current.scrollTop = 0;
+    }
+  }, [activeTab, showUpdatesOnly, deferredSearch]);
 
   // Description cache: detected_path -> description
   const [descriptionMap, setDescriptionMap] = useState<Record<string, string>>({});
@@ -66,47 +84,73 @@ export function LocalCliPage() {
   const [fetchProgress, setFetchProgress] = useState<{ total: number } | null>(null);
   const [descriptionRetryToken, setDescriptionRetryToken] = useState(0);
   const attemptedDescriptionPathsRef = useRef<Set<string>>(new Set());
+  const inFlightDescriptionPathsRef = useRef<Set<string>>(new Set());
+  const descriptionBatchEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 为缺少描述的工具补齐描述。
-  //
-  // 这里一次性把所有缺失路径交给后端并发解析，而不是逐个 await：
-  // 旧实现每个工具发一次 IPC、启一个子进程（最长 5 秒），并在每轮触发两次
-  // setState，导致这个 784 行的页面被整体重渲染 2N 次。
+  // 独立追踪 inFlightDescriptionPathsRef 与 currentMissingPaths：
+  // - 同一路径仍在缺失且抓取中时，不重复发起并发 IPC；
+  // - 列表变更使在途路径被移除或已带描述时，推进批次世代号并清理进度提示，忽略过期结果。
   useEffect(() => {
-    if (isLoading || tools.length === 0) return;
-    const missing = tools.filter(
-      (t) =>
-        !t.description &&
-        !descriptionMap[t.detected_path] &&
-        !attemptedDescriptionPathsRef.current.has(t.detected_path)
-    );
-    if (missing.length === 0) {
+    if (isLoading) return;
+    if (tools.length === 0) {
+      if (inFlightDescriptionPathsRef.current.size > 0) {
+        descriptionBatchEpochRef.current += 1;
+        inFlightDescriptionPathsRef.current.clear();
+      }
       setIsFetchingDesc(false);
       setFetchProgress(null);
       return;
     }
 
-    // 先标记为「已尝试」，避免这一批在 effect 重跑时被重复请求。
-    const attemptedPaths = missing.map((t) => t.detected_path);
-    for (const path of attemptedPaths) {
-      attemptedDescriptionPathsRef.current.add(path);
+    const currentMissingSet = new Set(
+      tools
+        .filter((t) => !t.description && !descriptionMap[t.detected_path])
+        .map((t) => t.detected_path)
+    );
+    if (currentMissingSet.size === 0) {
+      if (inFlightDescriptionPathsRef.current.size > 0) {
+        descriptionBatchEpochRef.current += 1;
+        inFlightDescriptionPathsRef.current.clear();
+      }
+      setIsFetchingDesc(false);
+      setFetchProgress(null);
+      return;
     }
 
-    let cancelled = false;
-    // 请求是否已有结论（成功或失败）。只有「尚未有结论就被中断」的批次
-    // 才需要在 cleanup 里撤销标记，否则这些工具的描述将永远不会再被抓取；
-    // 已有结论的批次必须保留标记，不然 effect 重跑会把它们再请求一遍。
-    let settled = false;
+    const missing = tools.filter(
+      (t) =>
+        currentMissingSet.has(t.detected_path) &&
+        !attemptedDescriptionPathsRef.current.has(t.detected_path) &&
+        !inFlightDescriptionPathsRef.current.has(t.detected_path)
+    );
+    if (missing.length === 0) {
+      return;
+    }
+
+    const batchPaths = missing.map((t) => t.detected_path);
+    const batchEpoch = descriptionBatchEpochRef.current;
+    for (const path of batchPaths) {
+      attemptedDescriptionPathsRef.current.add(path);
+      inFlightDescriptionPathsRef.current.add(path);
+    }
+
     setIsFetchingDesc(true);
-    // 整批只有一次 IPC，没有逐项进度可言，只报告本批规模
-    setFetchProgress({ total: missing.length });
+    setFetchProgress({ total: batchPaths.length });
 
     (async () => {
       try {
-        const results = await api.fetchLocalCliDescriptions(attemptedPaths);
-        if (cancelled) return;
+        const results = await api.fetchLocalCliDescriptions(batchPaths);
+        if (!mountedRef.current || descriptionBatchEpochRef.current !== batchEpoch) return;
         if (results.length > 0) {
-          // 一次性合并，只触发一次重渲染
           setDescriptionMap((prev) => {
             const next = { ...prev };
             for (const [path, desc] of results) next[path] = desc;
@@ -114,27 +158,21 @@ export function LocalCliPage() {
           });
         }
       } catch {
-        if (cancelled) return;
         // 整批失败时保持已有描述，不阻断页面
       } finally {
-        settled = true;
-        if (!cancelled) {
-          setIsFetchingDesc(false);
-          setFetchProgress(null);
-          void refetch();
+        if (descriptionBatchEpochRef.current === batchEpoch) {
+          for (const path of batchPaths) {
+            inFlightDescriptionPathsRef.current.delete(path);
+          }
+          if (mountedRef.current && inFlightDescriptionPathsRef.current.size === 0) {
+            setIsFetchingDesc(false);
+            setFetchProgress(null);
+            void refetch();
+          }
         }
       }
     })();
-
-    return () => {
-      cancelled = true;
-      if (settled) return;
-      // 本批在拿到结果前被中断，结果会被丢弃 —— 撤销标记以便下次重试
-      for (const path of attemptedPaths) {
-        attemptedDescriptionPathsRef.current.delete(path);
-      }
-    };
-  }, [tools, isLoading, refetch, descriptionRetryToken]);
+  }, [tools, isLoading, refetch, descriptionRetryToken, descriptionMap]);
 
   const getToolDescription = (tool: LocalCliTool): string | undefined => {
     return tool.description || descriptionMap[tool.detected_path] || undefined;
@@ -166,7 +204,7 @@ export function LocalCliPage() {
       items = items.filter((t) => t.update_available);
     }
 
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     if (q) {
       items = items.filter(
         (t) =>
@@ -187,7 +225,7 @@ export function LocalCliPage() {
       }
       return a.id.localeCompare(b.id);
     });
-  }, [tools, activeTab, showUpdatesOnly, search, descriptionMap]);
+  }, [tools, activeTab, showUpdatesOnly, deferredSearch, descriptionMap]);
 
   const busyMessage = useMemo(() => {
     if (isChecking) return t("localCli.checking");
@@ -251,6 +289,7 @@ export function LocalCliPage() {
 
   const handleRescan = () => {
     if (isChecking || isUpdating || isUninstalling || bulkUpdateProgress !== null) return;
+    setBulkFailures([]);
     setDescriptionMap({});
     attemptedDescriptionPathsRef.current.clear();
     setFetchProgress(null);
@@ -273,8 +312,10 @@ export function LocalCliPage() {
 
     let done = 0;
     let success = 0;
-    const failures: string[] = [];
+    const failureDetails: Array<{ id: string; detectedPath: string; error: string }> = [];
+    setBulkFailures([]);
     setBulkUpdateProgress({ done, total });
+    const taskId = startTask(t("localCli.updatesFocus.bulkUpdate"), { done: 0, total });
 
     for (const tool of targets) {
       try {
@@ -288,22 +329,39 @@ export function LocalCliPage() {
               : t
           );
         });
-      } catch {
-        failures.push(tool.id);
+      } catch (err: unknown) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const firstLine =
+          rawMsg
+            .split(/\r?\n/)
+            .find((l) => l.trim())
+            ?.trim() || rawMsg;
+        failureDetails.push({
+          id: tool.id,
+          detectedPath: tool.detected_path,
+          error: firstLine.length > 160 ? `${firstLine.slice(0, 157)}...` : firstLine,
+        });
       }
       done += 1;
       setBulkUpdateProgress({ done, total });
+      updateTask(taskId, { progress: { done, total } });
     }
 
     await queryClient.invalidateQueries({ queryKey: LOCAL_CLI_QUERY_KEY });
     setBulkUpdateProgress(null);
 
-    const failed = failures.length;
+    const failed = failureDetails.length;
     if (failed === 0) {
+      finishTask(taskId, t("localCli.updatesFocus.bulkAllSuccess", { success }));
       appToast.success(t("localCli.updatesFocus.bulkAllSuccess", { success }));
     } else {
+      setBulkFailures(failureDetails);
       const summary = t("localCli.updatesFocus.bulkSummary", { success, failed });
-      const names = formatFailurePreview(failures, i18n.language);
+      const names = formatFailurePreview(
+        failureDetails.map((item) => item.id),
+        i18n?.language
+      );
+      failTask(taskId, summary);
       appToast.error(`${summary} · ${t("localCli.updatesFocus.bulkFailedItems", { names })}`);
     }
   };
@@ -325,8 +383,13 @@ export function LocalCliPage() {
   const handleConfirmUninstall = async () => {
     if (!pendingUninstall || isUninstalling) return;
     const tool = pendingUninstall;
-    await uninstallTool(tool);
-    setPendingUninstall(null);
+    try {
+      await uninstallTool(tool);
+    } catch {
+      // 错误提示由 useUninstallLocalCliTool 的 onError 统一处理
+    } finally {
+      setPendingUninstall(null);
+    }
   };
 
   const handleFocusUpdates = (tab?: string) => {
@@ -394,35 +457,28 @@ export function LocalCliPage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 mb-4 flex-wrap">
-              <ManagerTabButton
-                active={activeTab === "all"}
-                onClick={() => {
-                  setActiveTab("all");
-                  setSearch("");
-                }}
-                label={t("localCli.tabs.all", { count: tabCounts.all })}
-              />
-              {activeManagers.map((manager) => (
-                <ManagerTabButton
-                  key={manager}
-                  active={activeTab === manager}
-                  onClick={() => {
-                    setActiveTab(manager);
-                    setSearch("");
-                  }}
-                  label={t(`localCli.tabs.${manager}`, {
-                    count: tabCounts[manager] || 0,
-                  })}
-                />
-              ))}
-            </div>
+            <SegmentedTabBar
+              value={activeTab}
+              onChange={(next) => {
+                setActiveTab(next);
+                setSearch("");
+              }}
+              items={[
+                { value: "all", label: t("localCli.tabs.all", { count: tabCounts.all }) },
+                ...activeManagers.map((manager) => ({
+                  value: manager,
+                  label: t(`localCli.tabs.${manager}`, { count: tabCounts[manager] || 0 }),
+                })),
+              ]}
+              className="flex items-center gap-2 mb-4 flex-wrap"
+            />
 
             <div className="flex gap-3 items-center flex-wrap">
               <div className="relative flex-1 min-w-[300px]">
                 <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                 <input
                   type="text"
+                  data-global-search="true"
                   placeholder={t("localCli.search")}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
@@ -430,6 +486,37 @@ export function LocalCliPage() {
                 />
               </div>
             </div>
+
+            {bulkFailures.length > 0 && (
+              <div className="mt-4 rounded-2xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-destructive flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    {t("localCli.updatesFocus.bulkErrorSummary", { count: bulkFailures.length })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBulkFailures([])}
+                    className="text-muted-foreground hover:text-foreground"
+                    aria-label={t("common.close", "Close")}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <ul className="space-y-1 text-muted-foreground max-h-28 overflow-y-auto">
+                  {bulkFailures.map((item) => (
+                    <li
+                      key={item.detectedPath}
+                      className="truncate"
+                      title={`${item.id} (${item.detectedPath}): ${item.error}`}
+                    >
+                      <span className="font-mono font-medium text-foreground">{item.id}</span>:{" "}
+                      {item.error}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {updateCount > 0 && (
               <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-primary/15 bg-primary/5 px-4 py-3">
@@ -519,21 +606,21 @@ export function LocalCliPage() {
         ref={listContainerRef}
         className="flex-1 overflow-y-auto overscroll-contain px-8 pb-8"
         onScroll={(e) => {
-          const top = (e.currentTarget as HTMLDivElement).scrollTop;
-          setIsHeaderCollapsed(top > 8);
+          const el = e.currentTarget as HTMLDivElement;
+          setIsHeaderCollapsed((prev) => nextHeaderCollapsedState(el, prev));
         }}
       >
         <div className={`max-w-6xl mx-auto ${isHeaderCollapsed ? "pt-4" : "pt-6"}`}>
           {isLoading ? (
-            <div className="flex flex-col items-center justify-center py-20">
-              <Loader2 className="w-10 h-10 text-blue-500 animate-spin mb-4" />
-              <p className="text-sm text-muted-foreground">{t("localCli.loading")}</p>
-            </div>
+            <CardGridSkeleton count={6} />
           ) : filtered.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-              {filtered.map((tool) => (
+            <VirtualizedCardGrid
+              items={filtered}
+              scrollContainerRef={listContainerRef}
+              getKey={(tool) => tool.detected_path}
+              estimatedRowHeight={240}
+              renderItem={(tool) => (
                 <CliToolCard
-                  key={tool.detected_path}
                   tool={tool}
                   description={getToolDescription(tool)}
                   isFetchingDesc={
@@ -547,11 +634,15 @@ export function LocalCliPage() {
                     isUninstalling && uninstallingTool?.detected_path === tool.detected_path
                   }
                   isAnyOperationPending={
-                    isUpdating || isChecking || isUninstalling || bulkUpdateProgress !== null
+                    isRescanning ||
+                    isUpdating ||
+                    isChecking ||
+                    isUninstalling ||
+                    bulkUpdateProgress !== null
                   }
                 />
-              ))}
-            </div>
+              )}
+            />
           ) : (
             <div className="flex flex-col items-center justify-center py-20 apple-card">
               <div className="w-20 h-20 rounded-full bg-secondary flex items-center justify-center mb-5">
@@ -562,11 +653,13 @@ export function LocalCliPage() {
                 )}
               </div>
               <p className="text-sm text-muted-foreground">
-                {search || activeTab !== "all"
+                {search.trim()
                   ? t("localCli.empty.noResults", { query: search })
-                  : showUpdatesOnly
-                    ? t("localCli.empty.noUpdates")
-                    : t("localCli.empty.all")}
+                  : activeTab !== "all"
+                    ? t("localCli.empty.noItemsInFilter")
+                    : showUpdatesOnly
+                      ? t("localCli.empty.noUpdates")
+                      : t("localCli.empty.all")}
               </p>
               {(search || activeTab !== "all") && (
                 <button
@@ -629,30 +722,6 @@ export function LocalCliPage() {
   );
 }
 
-function ManagerTabButton({
-  active,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`h-9 px-4 rounded-lg text-sm transition-colors border ${
-        active
-          ? "bg-primary text-primary-foreground border-primary"
-          : "bg-card text-muted-foreground border-border hover:text-foreground hover:border-primary/40"
-      }`}
-    >
-      {label}
-    </button>
-  );
-}
-
 function formatLastChecked(value: string | undefined, fallback: string): string {
   if (!value) return fallback;
   const date = new Date(value);
@@ -666,7 +735,7 @@ function formatLastChecked(value: string | undefined, fallback: string): string 
   }).format(date);
 }
 
-function CliToolCard({
+const CliToolCard = React.memo(function CliToolCard({
   tool,
   description,
   isFetchingDesc,
@@ -689,12 +758,14 @@ function CliToolCard({
 }) {
   const { t } = useTranslation();
   const hasUpdate = tool.update_available;
-  const canRunUpdate = hasUpdate || canNativeSelfUpdate(tool);
+  const isFailed = tool.update_status === "failed";
+  const isNativeSelfUpdater = canNativeSelfUpdate(tool);
+  const canRunUpdate = hasUpdate || isNativeSelfUpdater || (isFailed && canAutoUpdate(tool));
   const packageName = tool.package_name && tool.package_name !== tool.id ? tool.package_name : null;
   const lastChecked = formatLastChecked(tool.last_checked, t("localCli.card.notChecked"));
 
   return (
-    <div className="apple-card p-4 group flex flex-col relative">
+    <div className="apple-card p-4 group flex flex-col relative h-full">
       <div className="flex items-start justify-between gap-3 mb-3">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2.5 mb-1 flex-wrap">
@@ -710,6 +781,11 @@ function CliToolCard({
             {tool.update_status === "success" && (
               <span className="text-[10px] bg-emerald-500/15 text-emerald-600 border border-emerald-500/40 px-2 py-0.5 rounded-full font-medium">
                 {t("localCli.updated")}
+              </span>
+            )}
+            {isFailed && (
+              <span className="text-[10px] bg-destructive/15 text-destructive border border-destructive/40 px-2 py-0.5 rounded-full font-medium">
+                {t("localCli.updateFailed")}
               </span>
             )}
           </div>
@@ -731,6 +807,11 @@ function CliToolCard({
             <button
               onClick={() => onUpdate(tool)}
               disabled={isAnyOperationPending}
+              title={
+                isNativeSelfUpdater && !hasUpdate
+                  ? t("localCli.card.nativeSelfUpdateHint")
+                  : undefined
+              }
               className="apple-button-primary h-8 px-3 text-xs flex items-center gap-1.5"
             >
               {isUpdating ? (
@@ -741,7 +822,11 @@ function CliToolCard({
               ) : (
                 <>
                   <Download className="w-3.5 h-3.5" />
-                  {hasUpdate ? t("localCli.update") : t("localCli.card.checkAndUpdate")}
+                  {isFailed
+                    ? t("localCli.card.retryUpdate")
+                    : hasUpdate
+                      ? t("localCli.update")
+                      : t("localCli.card.checkAndUpdate")}
                 </>
               )}
             </button>
@@ -770,11 +855,10 @@ function CliToolCard({
         </div>
       </div>
 
-      {/* Description */}
       {description ? (
         <p
           title={description}
-          className="text-sm text-muted-foreground leading-5 mb-3 overflow-hidden [display:-webkit-box] [-webkit-line-clamp:2] [-webkit-box-orient:vertical]"
+          className="text-sm text-muted-foreground leading-5 mb-3 line-clamp-2"
         >
           {description}
         </p>
@@ -789,13 +873,24 @@ function CliToolCard({
         <p
           role="status"
           title={tool.update_check_error}
-          className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-400 break-words"
+          className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 break-words"
         >
           {t("localCli.card.checkFailed", { error: tool.update_check_error })}
         </p>
       )}
 
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 mb-3 text-xs">
+      {tool.update_log && (
+        <details className="mb-3 rounded-lg border border-border/70 bg-secondary/40 px-2.5 py-1.5 text-xs">
+          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground select-none">
+            {t("localCli.card.updateLog")}
+          </summary>
+          <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-foreground/90">
+            {tool.update_log}
+          </pre>
+        </details>
+      )}
+
+      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 mb-3 text-xs mt-auto">
         <div className="min-w-0">
           <span className="text-muted-foreground">{t("localCli.card.version")}</span>{" "}
           <span className="font-mono font-medium text-foreground">
@@ -835,4 +930,4 @@ function CliToolCard({
       </div>
     </div>
   );
-}
+});

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { useRepositories } from "../hooks/useRepositories";
 import { useTranslation } from "react-i18next";
 import {
   ChevronDown,
@@ -61,10 +62,7 @@ export function FeaturedRepositories({
     },
   });
 
-  const { data: existingRepos } = useQuery({
-    queryKey: ["repositories"],
-    queryFn: api.getRepositories,
-  });
+  const { data: existingRepos } = useRepositories();
 
   const isAdded = (url: string) => {
     return existingRepos?.some((repo) => repo.url === url) || false;
@@ -82,7 +80,7 @@ export function FeaturedRepositories({
 
   if (isLoading) {
     return (
-      <div className="macos-card p-5 animate-pulse">
+      <div className="apple-card p-5 animate-pulse">
         <div className="h-5 bg-muted rounded w-1/3 mb-4"></div>
         <div className="h-4 bg-muted rounded w-2/3"></div>
       </div>
@@ -151,7 +149,7 @@ export function FeaturedRepositories({
                       className={`self-end sm:self-auto sm:ml-4 text-xs flex items-center gap-1.5 disabled:opacity-50 ${
                         added
                           ? "px-3 py-1.5 bg-success/10 text-success rounded-lg cursor-default"
-                          : "macos-button-primary"
+                          : "apple-button-primary"
                       }`}
                     >
                       {added ? (
@@ -182,7 +180,7 @@ export function FeaturedRepositories({
   }
 
   return (
-    <div className={variant === "sidebar" ? "apple-card p-4" : "macos-card p-5"}>
+    <div className={variant === "sidebar" ? "apple-card p-4" : "apple-card p-5"}>
       {showHeader && (
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
@@ -194,7 +192,7 @@ export function FeaturedRepositories({
             onClick={() => refreshMutation.mutate()}
             disabled={refreshMutation.isPending}
             title={t("repositories.featured.refresh")}
-            className="macos-button-secondary text-xs flex items-center gap-1.5 disabled:opacity-50"
+            className="apple-button-secondary text-xs flex items-center gap-1.5 disabled:opacity-50"
           >
             {refreshMutation.isPending ? (
               <>
@@ -289,7 +287,7 @@ export function FeaturedRepositories({
                             className={`self-end sm:self-auto sm:ml-4 text-xs flex items-center gap-1.5 disabled:opacity-50 ${
                               added
                                 ? "px-3 py-1.5 bg-success/10 text-success rounded-lg cursor-default"
-                                : "macos-button-primary"
+                                : "apple-button-primary"
                             }`}
                           >
                             {added ? (

@@ -104,12 +104,11 @@ fn detect_content_type(data: &[u8]) -> ContentType {
     }
 
     // Mach-O: \xfe\xed\xfa (big-endian) 或 \xcf\xfa\xed\xfe (little-endian)
-    if data.len() >= 4 {
-        if (data[0] == 0xFE && data[1] == 0xED && data[2] == 0xFA)
-            || (data[0] == 0xCF && data[1] == 0xFA && data[2] == 0xED && data[3] == 0xFE)
-        {
-            return ContentType::MachO;
-        }
+    if data.len() >= 4
+        && ((data[0] == 0xFE && data[1] == 0xED && data[2] == 0xFA)
+            || (data[0] == 0xCF && data[1] == 0xFA && data[2] == 0xED && data[3] == 0xFE))
+    {
+        return ContentType::MachO;
     }
 
     // ZIP: PK\x03\x04
@@ -372,9 +371,10 @@ fn make_finding(file_path: &str, expected: &str, actual: &str, severity: IssueSe
         file_path: Some(file_path.to_string()),
         line_number: None,
         snippet: None,
-        remediation: Some(format!(
+        remediation: Some(
             "Rename the file to match its actual content type or remove it if it is malicious."
-        )),
+                .to_string(),
+        ),
         analyzer: ANALYZER_NAME,
         finding_kind: FindingKind::Security,
         rule_source: None,

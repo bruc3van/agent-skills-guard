@@ -16,9 +16,9 @@ use crate::security::policy::ScanPolicy;
 /// 常见大目录（与 crate::security::SKIP_DIR_NAMES 共用）
 use crate::security::SKIP_DIR_NAMES;
 
-const SKIP_FILE_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
+pub(crate) const SKIP_FILE_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 
-fn should_skip_context_dir(name: &str) -> bool {
+pub(crate) fn should_skip_context_dir(name: &str) -> bool {
     name != "__pycache__" && SKIP_DIR_NAMES.contains(&name)
 }
 
@@ -110,6 +110,10 @@ impl SkillFileType {
     }
 }
 
+pub(crate) fn is_root_skill_md(rel_path: &str) -> bool {
+    !rel_path.contains('/') && !rel_path.contains('\\') && rel_path.eq_ignore_ascii_case("skill.md")
+}
+
 // ── SkillManifest ──
 
 /// Skill 清单元数据（从 skill.md front-matter 或目录结构中提取）
@@ -184,10 +188,98 @@ pub struct SkillContext {
     /// 内存中的文件内容（单文件扫描或无需落盘时使用，键为相对路径）
     pub file_contents: HashMap<String, String>,
     read_bytes: Cell<u64>,
+    counted_paths: std::cell::RefCell<std::collections::HashSet<String>>,
     pub read_incomplete: Cell<bool>,
 }
 
 impl SkillContext {
+    /// 为目录单遍扫描创建空上下文（供 scanner::scan_directory 复用同一轮 WalkDir 与文件读取）
+    pub(crate) fn new_empty_for_directory(skill_dir: PathBuf, scan_policy: ScanPolicy) -> Self {
+        Self {
+            scan_mode: ScanMode::Directory,
+            skill_dir: Some(skill_dir),
+            skill_md_path: None,
+            manifest: None,
+            instruction_body: None,
+            files: Vec::new(),
+            file_inventory_truncated: false,
+            referenced_files: Vec::new(),
+            script_files: Vec::new(),
+            asset_files: Vec::new(),
+            scan_policy,
+            file_contents: HashMap::new(),
+            read_bytes: Cell::new(0),
+            counted_paths: std::cell::RefCell::new(std::collections::HashSet::new()),
+            read_incomplete: Cell::new(false),
+        }
+    }
+
+    /// 在目录单遍遍历期间向上下文登记一个已探测样本的文件
+    pub(crate) fn record_directory_file(
+        &mut self,
+        rel_path: String,
+        abs_path: PathBuf,
+        size_bytes: u64,
+        sample: &[u8],
+    ) {
+        if self.files.len() >= self.scan_policy.file_limits.max_files {
+            self.file_inventory_truncated = true;
+            return;
+        }
+        if abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("skill.md"))
+            && (is_root_skill_md(&rel_path) || self.skill_md_path.is_none())
+        {
+            self.skill_md_path = Some(abs_path.clone());
+        }
+        let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let mut file_type = SkillFileType::from_extension(ext);
+        let is_hidden = rel_path.split(['/', '\\']).any(|seg| seg.starts_with('.'));
+        let is_binary = crate::security::scanner::is_binary_sample(sample);
+        if file_type == SkillFileType::Unknown && !is_binary && sample.starts_with(b"#!") {
+            file_type = SkillFileType::Script;
+        }
+        if file_type.is_script() {
+            self.script_files.push(PathBuf::from(&rel_path));
+        }
+        if matches!(file_type, SkillFileType::Asset | SkillFileType::Binary) {
+            self.asset_files.push(PathBuf::from(&rel_path));
+        }
+        self.files.push(SkillFile {
+            relative_path: PathBuf::from(rel_path),
+            absolute_path: abs_path,
+            file_type,
+            size_bytes,
+            is_binary,
+            is_hidden,
+        });
+    }
+
+    /// 在目录单遍遍历结束后，利用已读取的 SKILL.md 内容完成 manifest 与引用提取
+    pub(crate) fn finalize_directory_context(
+        &mut self,
+        skill_md_content: Option<String>,
+        manifest_incomplete: bool,
+    ) {
+        if let Some(content) = skill_md_content {
+            let (m, b) = Self::parse_frontmatter(&content);
+            self.manifest = m;
+            self.instruction_body = Some(b);
+        } else if manifest_incomplete {
+            self.read_incomplete.set(true);
+        }
+        if self.scan_policy.strict_structure_enabled {
+            if let (Some(body), Some(dir)) = (&self.instruction_body, &self.skill_dir) {
+                let refs = crate::security::referenced_files::extract_references(body, Some(dir));
+                for ref_path in refs {
+                    self.referenced_files.push(PathBuf::from(ref_path));
+                }
+            }
+        }
+    }
+
     /// 创建一个新的 SkillContext（仅测试使用；生产代码走 for_single_file/for_directory）
     #[cfg(test)]
     pub fn new(scan_mode: ScanMode, skill_dir: Option<PathBuf>, scan_policy: ScanPolicy) -> Self {
@@ -205,60 +297,85 @@ impl SkillContext {
             scan_policy,
             file_contents: HashMap::new(),
             read_bytes: Cell::new(0),
+            counted_paths: std::cell::RefCell::new(std::collections::HashSet::new()),
             read_incomplete: Cell::new(false),
         }
     }
 
-    /// 读取文件文本：优先使用 `file_contents`，否则从磁盘读取
+    /// 读取文件文本：优先使用 `file_contents`，否则从磁盘读取。
+    /// 同一路径在一次扫描中仅计入一次字节预算，既避免多分析器重复扣减，也保留预算上限保护。
     pub fn read_text_file(&self, file: &SkillFile) -> Option<String> {
         let rel = file.relative_path.to_string_lossy();
-        let cached = self.file_contents.get(rel.as_ref()).or_else(|| {
+        let rel_key = rel.as_ref();
+        let already_counted = self.counted_paths.borrow().contains(rel_key);
+        let cached = self.file_contents.get(rel_key).or_else(|| {
             file.absolute_path
                 .to_str()
                 .and_then(|p| self.file_contents.get(p))
         });
-        let remaining = self
-            .scan_policy
-            .file_limits
-            .max_total_scan_bytes
-            .saturating_sub(self.read_bytes.get());
-        let limit = self
-            .scan_policy
-            .file_limits
-            .max_scan_file_size_bytes
-            .min(remaining);
-        let content = if let Some(content) = cached {
-            if content.len() as u64 > limit {
-                self.read_incomplete.set(true);
-                return None;
+
+        if let Some(content) = cached {
+            if !already_counted {
+                let remaining = self
+                    .scan_policy
+                    .file_limits
+                    .max_total_scan_bytes
+                    .saturating_sub(self.read_bytes.get());
+                let limit = self
+                    .scan_policy
+                    .file_limits
+                    .max_scan_file_size_bytes
+                    .min(remaining);
+                if content.len() as u64 > limit {
+                    self.read_incomplete.set(true);
+                    return None;
+                }
+                self.read_bytes
+                    .set(self.read_bytes.get().saturating_add(content.len() as u64));
+                self.counted_paths.borrow_mut().insert(rel_key.to_string());
             }
-            content.clone()
+            return Some(content.clone());
+        }
+        let limit = if already_counted {
+            self.scan_policy.file_limits.max_scan_file_size_bytes
         } else {
-            let meta = std::fs::symlink_metadata(&file.absolute_path)
-                .map_err(|_| self.read_incomplete.set(true))
-                .ok()?;
-            if !meta.is_file() || meta.len() > limit {
-                self.read_incomplete.set(true);
-                return None;
-            }
-            let mut bytes = Vec::new();
-            std::fs::File::open(&file.absolute_path)
-                .map_err(|_| self.read_incomplete.set(true))
-                .ok()?
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(|_| self.read_incomplete.set(true))
-                .ok()?;
-            if bytes.len() as u64 > limit {
-                self.read_incomplete.set(true);
-                return None;
-            }
-            String::from_utf8(bytes)
-                .map_err(|_| self.read_incomplete.set(true))
-                .ok()?
+            let remaining = self
+                .scan_policy
+                .file_limits
+                .max_total_scan_bytes
+                .saturating_sub(self.read_bytes.get());
+            self.scan_policy
+                .file_limits
+                .max_scan_file_size_bytes
+                .min(remaining)
         };
-        self.read_bytes
-            .set(self.read_bytes.get().saturating_add(content.len() as u64));
+        let meta = std::fs::symlink_metadata(&file.absolute_path)
+            .map_err(|_| self.read_incomplete.set(true))
+            .ok()?;
+        if !meta.is_file() || meta.len() > limit {
+            self.read_incomplete.set(true);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&file.absolute_path)
+            .map_err(|_| self.read_incomplete.set(true))
+            .ok()?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| self.read_incomplete.set(true))
+            .ok()?;
+        if bytes.len() as u64 > limit {
+            self.read_incomplete.set(true);
+            return None;
+        }
+        let content = String::from_utf8(bytes)
+            .map_err(|_| self.read_incomplete.set(true))
+            .ok()?;
+        if !already_counted {
+            self.read_bytes
+                .set(self.read_bytes.get().saturating_add(content.len() as u64));
+            self.counted_paths.borrow_mut().insert(rel_key.to_string());
+        }
         Some(content)
     }
 
@@ -339,6 +456,7 @@ impl SkillContext {
             scan_policy: policy,
             file_contents,
             read_bytes: Cell::new(0),
+            counted_paths: std::cell::RefCell::new(std::collections::HashSet::new()),
             read_incomplete: Cell::new(false),
         }
     }
@@ -404,7 +522,8 @@ impl SkillContext {
             if entry
                 .file_name()
                 .to_str()
-                .map_or(false, |n| n.eq_ignore_ascii_case("skill.md"))
+                .is_some_and(|n| n.eq_ignore_ascii_case("skill.md"))
+                && (is_root_skill_md(&rel_path) || skill_md_path.is_none())
             {
                 skill_md_path = Some(abs_path.clone());
             }
@@ -486,12 +605,14 @@ impl SkillContext {
             (None, None)
         };
 
-        // 提取引用的文件
+        // 提取引用的文件（仅 strict_structure 启用时才消费，避免默认扫描无谓全文正则与磁盘 exists() 探测）
         let mut referenced_files = Vec::new();
-        if let Some(ref body) = instruction_body {
-            let refs = crate::security::referenced_files::extract_references(body, Some(path));
-            for ref_path in refs {
-                referenced_files.push(PathBuf::from(ref_path));
+        if policy.strict_structure_enabled {
+            if let Some(ref body) = instruction_body {
+                let refs = crate::security::referenced_files::extract_references(body, Some(path));
+                for ref_path in refs {
+                    referenced_files.push(PathBuf::from(ref_path));
+                }
             }
         }
 
@@ -509,6 +630,7 @@ impl SkillContext {
             scan_policy: policy,
             file_contents: HashMap::new(),
             read_bytes: Cell::new(0),
+            counted_paths: std::cell::RefCell::new(std::collections::HashSet::new()),
             read_incomplete: Cell::new(manifest_incomplete),
         })
     }
@@ -927,5 +1049,49 @@ mod review_regressions {
         let ctx = SkillContext::for_directory(temp.path().to_str().unwrap(), policy).unwrap();
         assert!(ctx.read_text_file(&ctx.files[0]).is_none());
         assert!(ctx.read_incomplete.get());
+    }
+
+    #[test]
+    fn root_skill_md_is_not_overridden_by_subdir_and_counted_file_rereads_under_exhausted_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("SKILL.md"), "---\nname: root\n---\nbody").unwrap();
+        std::fs::create_dir_all(temp.path().join("sub")).unwrap();
+        std::fs::write(
+            temp.path().join("sub/SKILL.md"),
+            "---\nname: nested\n---\nnested",
+        )
+        .unwrap();
+        let policy = ScanPolicy::builtin_default().clone();
+        let ctx =
+            SkillContext::for_directory(temp.path().join(".").to_str().unwrap(), policy.clone())
+                .unwrap();
+        assert!(ctx
+            .skill_md_path
+            .as_ref()
+            .is_some_and(|p| p.ends_with("SKILL.md") && !p.to_string_lossy().contains("sub")));
+
+        // 模拟已计入预算但未进入内存缓存的文件，在总预算耗尽后再次读取仍应受单文件上限而非 remaining 截断。
+        let big = temp.path().join("re.py");
+        std::fs::write(&big, "z".repeat(40)).unwrap();
+        let mut tight_policy = policy;
+        tight_policy.file_limits.max_scan_file_size_bytes = 80;
+        tight_policy.file_limits.max_total_scan_bytes = 40;
+        let mut ctx = SkillContext::new(
+            ScanMode::Directory,
+            Some(temp.path().to_path_buf()),
+            tight_policy,
+        );
+        let file = SkillFile {
+            relative_path: PathBuf::from("re.py"),
+            absolute_path: big,
+            file_type: SkillFileType::Script,
+            size_bytes: 40,
+            is_binary: false,
+            is_hidden: false,
+        };
+        assert!(ctx.read_text_file(&file).is_some());
+        ctx.file_contents.clear();
+        assert!(ctx.read_text_file(&file).is_some());
+        assert!(!ctx.read_incomplete.get());
     }
 }

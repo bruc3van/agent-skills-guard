@@ -1,6 +1,6 @@
 [package]
 name = "agent-skills-guard"
-version = "1.3.7"
+version = "1.4.0"
 description = "A secure manager for agent skills"
 authors = ["@bruc3van"]
 edition = "2021"
@@ -18,7 +18,6 @@ rust-i18n = "3"
 tauri = { version = "~2.9.0", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-dialog = "~2.6.0"
 tauri-plugin-process = "~2.3.0"
-tauri-plugin-store = "~2.4.0"
 tauri-plugin-updater = "~2.9.0"
 
 # 序列化
@@ -33,13 +32,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
 # 异步运行时
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs"] }
 
 # 并行计算
 rayon = "1.10"
 
 # 错误处理
-thiserror = "2.0"
 anyhow = "1.0"
 
 # 日志
@@ -73,7 +71,6 @@ zip = "2.2"
 
 # TAR解压
 tar = "0.4"
-flate2 = "1.0"
 
 # OS 插件
 tauri-plugin-os = "~2.3.0"

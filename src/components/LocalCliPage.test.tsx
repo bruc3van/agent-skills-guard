@@ -153,9 +153,8 @@ describe("LocalCliPage", () => {
     });
   });
 
-  // 中断的批次结果会被丢弃，必须允许重试；
-  // 而已有结论的批次不能重试（见上一个用例），两者由 settled 标志区分。
-  it("批次在拿到结果前被中断时，后续会重新请求这些工具", async () => {
+  // 同一路径仍在缺失且处于在途抓取时，后台列表推送不应重复发起并发 IPC。
+  it("在途批次未结束时，列表推送不会重复请求相同工具", async () => {
     let resolveFirst: (value: Array<[string, string]>) => void = () => {};
     fetchLocalCliDescriptions.mockImplementationOnce(
       () =>
@@ -171,20 +170,18 @@ describe("LocalCliPage", () => {
       expect(fetchLocalCliDescriptions).toHaveBeenCalledWith(["/home/u/.local/bin/bdc"]);
     });
 
-    // 结果尚未返回就让 effect 重跑（模拟列表刷新）
-    fetchLocalCliDescriptions.mockResolvedValue([]);
+    // 结果尚未返回就让 effect 重跑（模拟后台 local-cli-tools-updated 推送）
     mockTools = [...mockTools];
     rerender(<LocalCliPage />);
 
-    await waitFor(() => {
-      expect(fetchLocalCliDescriptions).toHaveBeenCalledTimes(2);
-    });
-    // 被中断的工具重新进入请求
-    expect(fetchLocalCliDescriptions).toHaveBeenLastCalledWith(["/home/u/.local/bin/bdc"]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchLocalCliDescriptions).toHaveBeenCalledTimes(1);
 
-    // 迟到的结果不应造成异常
     await act(async () => {
-      resolveFirst([["/home/u/.local/bin/bdc", "late result"]]);
+      resolveFirst([["/home/u/.local/bin/bdc", "settled result"]]);
+    });
+    await waitFor(() => {
+      expect(screen.getByText("settled result")).not.toBeNull();
     });
   });
 

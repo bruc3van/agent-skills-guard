@@ -73,13 +73,17 @@ impl MigrationManager {
     ) -> Result<SkillAdoptionSummary> {
         let inventory = discover_skill_inventory(tool_dirs)?;
         let existing_skills = self.db.get_skills()?;
+        let existing_index = build_existing_skill_index(&existing_skills);
         let mut summary = SkillAdoptionSummary {
             discovered: inventory.len(),
             ..SkillAdoptionSummary::default()
         };
 
+        let mut pending_saves = Vec::new();
         for group in inventory {
-            if let Some(mut skill) = find_existing_skill_for_group(&existing_skills, &group) {
+            if let Some(mut skill) =
+                find_existing_skill_for_group_indexed(&existing_skills, &existing_index, &group)
+            {
                 let mut changed = false;
                 if !skill.installed {
                     skill.installed = true;
@@ -130,7 +134,7 @@ impl MigrationManager {
                 }
 
                 if changed {
-                    self.db.save_skill(&skill)?;
+                    pending_saves.push(skill);
                     summary.updated += 1;
                 }
                 continue;
@@ -153,8 +157,12 @@ impl MigrationManager {
             skill.linked_tools = merge_tools(&[], &group.tool_ids);
             skill.is_local_only = true;
 
-            self.db.save_skill(&skill)?;
+            pending_saves.push(skill);
             summary.created += 1;
+        }
+
+        if !pending_saves.is_empty() {
+            self.db.save_skills_batch(&pending_saves)?;
         }
 
         Ok(summary)
@@ -260,20 +268,42 @@ fn merge_entry_into_group(group: &mut InventoryGroup, entry: &InventoryEntry) {
     }
 }
 
-fn find_existing_skill_for_group(
-    existing_skills: &[Skill],
-    group: &InventoryGroup,
-) -> Option<Skill> {
-    existing_skills
-        .iter()
-        .find(|skill| skill_matches_group(skill, group))
-        .cloned()
+struct ExistingSkillIndex {
+    by_display_path: HashMap<String, usize>,
+    by_canonical_key: HashMap<String, usize>,
 }
 
-fn skill_matches_group(skill: &Skill, group: &InventoryGroup) -> bool {
-    skill_paths(skill).iter().any(|path| {
-        group.display_paths.contains(path) || canonical_key(Path::new(path)) == group.canonical_key
-    })
+/// 预先为既有技能构建 O(1) 路径索引，消除嵌套循环中的 O(G × S) canonicalize 系统调用
+fn build_existing_skill_index(existing_skills: &[Skill]) -> ExistingSkillIndex {
+    let mut by_display_path = HashMap::new();
+    let mut by_canonical_key = HashMap::new();
+    for (idx, skill) in existing_skills.iter().enumerate() {
+        for path in skill_paths(skill) {
+            by_display_path.entry(path.clone()).or_insert(idx);
+            let canon = canonical_key(Path::new(&path));
+            by_canonical_key.entry(canon).or_insert(idx);
+        }
+    }
+    ExistingSkillIndex {
+        by_display_path,
+        by_canonical_key,
+    }
+}
+
+fn find_existing_skill_for_group_indexed(
+    existing_skills: &[Skill],
+    index: &ExistingSkillIndex,
+    group: &InventoryGroup,
+) -> Option<Skill> {
+    for display_path in &group.display_paths {
+        if let Some(&idx) = index.by_display_path.get(display_path) {
+            return Some(existing_skills[idx].clone());
+        }
+    }
+    index
+        .by_canonical_key
+        .get(&group.canonical_key)
+        .map(|&idx| existing_skills[idx].clone())
 }
 
 fn skill_paths(skill: &Skill) -> Vec<String> {

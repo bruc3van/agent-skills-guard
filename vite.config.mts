@@ -37,5 +37,16 @@ export default defineConfig({
     minify: "esbuild",
     sourcemap: false,
     cssCodeSplit: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react/jsx-runtime"],
+          "query-vendor": ["@tanstack/react-query"],
+          "i18n-vendor": ["i18next", "react-i18next"],
+          "lucide-vendor": ["lucide-react"],
+          "radix-vendor": ["@radix-ui/react-alert-dialog"],
+        },
+      },
+    },
   },
 });

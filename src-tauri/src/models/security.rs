@@ -55,6 +55,7 @@ impl FindingKind {
                 "RESOURCE_ABUSE_",
                 "PATH_TRAVERSAL_",
                 "GLOB_HIDDEN_FILE_TARGETING",
+                "HIDDEN_FILE_WITH_CODE",
                 "EVAL_",
                 "EXEC_",
                 "IEX_",
@@ -63,6 +64,7 @@ impl FindingKind {
                 "OFFICE_VBA_MACRO",
                 "OFFICE_EMBEDDED_OLE",
                 "ALLOWED_TOOLS_READ_VIOLATION",
+                "ASSET_",
                 "ALLOWED_TOOLS_WRITE_VIOLATION",
                 "ALLOWED_TOOLS_BASH_VIOLATION",
                 "ALLOWED_TOOLS_GREP_VIOLATION",
@@ -199,7 +201,28 @@ pub struct KindCounts {
     pub structure: usize,
 }
 
-/// 报告级元数据（策略指纹等）
+/// 跨 Skill 关联分析的轻量摘要（单次目录扫描时直接产出并持久化，刷新跨 Skill 报告时免磁盘内容重读）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSkillSummary {
+    #[serde(default)]
+    pub is_collector: bool,
+    #[serde(default)]
+    pub is_exfiltrator: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspicious_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desc_tokens: Vec<String>,
+    #[serde(default)]
+    pub desc_is_collector: bool,
+    #[serde(default)]
+    pub desc_is_sender: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_fingerprint: Option<String>,
+}
+
+/// 报告级元数据（策略指纹、增量缓存键、跨 Skill 摘要等）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityReportMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +231,12 @@ pub struct SecurityReportMetadata {
     pub policy_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_skill_summary: Option<CrossSkillSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_partial_before_cross_skill: Option<bool>,
 }
 
 /// 安全等级

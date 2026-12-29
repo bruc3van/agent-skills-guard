@@ -42,162 +42,152 @@ import {
 
 declare const __APP_VERSION__: string;
 
-type MarkdownBlock =
-  | { type: "heading"; level: number; text: string }
-  | { type: "orderedList"; items: string[] }
-  | { type: "unorderedList"; items: string[] }
-  | { type: "paragraph"; text: string };
-
-function parseSimpleMarkdown(markdown: string): MarkdownBlock[] {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const blocks: MarkdownBlock[] = [];
-  let pendingOrderedList: string[] = [];
-  let pendingUnorderedList: string[] = [];
-  let pendingParagraph: string[] = [];
-
-  const flushLists = () => {
-    if (pendingOrderedList.length > 0) {
-      blocks.push({ type: "orderedList", items: pendingOrderedList });
-      pendingOrderedList = [];
-    }
-    if (pendingUnorderedList.length > 0) {
-      blocks.push({ type: "unorderedList", items: pendingUnorderedList });
-      pendingUnorderedList = [];
-    }
-  };
-
-  const flushParagraph = () => {
-    if (pendingParagraph.length > 0) {
-      blocks.push({ type: "paragraph", text: pendingParagraph.join("\n") });
-      pendingParagraph = [];
-    }
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      flushParagraph();
-      flushLists();
-      continue;
-    }
-
-    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
-    if (headingMatch) {
-      flushParagraph();
-      flushLists();
-      blocks.push({
-        type: "heading",
-        level: headingMatch[1].length,
-        text: headingMatch[2],
-      });
-      continue;
-    }
-
-    const orderedMatch = trimmed.match(/^\d+\.\s+(.*)$/);
-    if (orderedMatch) {
-      flushParagraph();
-      if (pendingUnorderedList.length > 0) {
-        flushLists();
-      }
-      pendingOrderedList.push(orderedMatch[1]);
-      continue;
-    }
-
-    const unorderedMatch = trimmed.match(/^[-*+]\s+(.*)$/);
-    if (unorderedMatch) {
-      flushParagraph();
-      if (pendingOrderedList.length > 0) {
-        flushLists();
-      }
-      pendingUnorderedList.push(unorderedMatch[1]);
-      continue;
-    }
-
-    if (pendingOrderedList.length > 0 || pendingUnorderedList.length > 0) {
-      flushLists();
-    }
-    pendingParagraph.push(trimmed);
-  }
-
-  flushParagraph();
-  flushLists();
-  return blocks;
-}
-
-function renderInlineMarkdown(text: string) {
-  if (!text.includes("**")) {
-    return text;
-  }
-
+function renderInlineMarkdown(text: string): ReactNode {
+  const tokenRe = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
   const nodes: ReactNode[] = [];
-  const regex = /\*\*(.+?)\*\*/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
+  let key = 0;
 
-  while ((match = regex.exec(text)) !== null) {
+  while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
       nodes.push(text.slice(lastIndex, match.index));
     }
-    nodes.push(
-      <strong
-        key={`bold-${match.index}-${match[1].length}`}
-        className="font-semibold text-foreground"
-      >
-        {match[1]}
-      </strong>
-    );
+    if (match[1] !== undefined) {
+      nodes.push(
+        <strong key={key++} className="font-semibold text-foreground">
+          {match[1]}
+        </strong>
+      );
+    } else if (match[2] !== undefined) {
+      nodes.push(
+        <code key={key++} className="px-1 py-0.5 rounded bg-secondary text-xs font-mono">
+          {match[2]}
+        </code>
+      );
+    } else if (match[3] !== undefined && match[4] !== undefined) {
+      nodes.push(
+        <a
+          key={key++}
+          href={match[4]}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-primary hover:underline"
+        >
+          {match[3]}
+        </a>
+      );
+    }
     lastIndex = match.index + match[0].length;
   }
 
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
-
+  if (lastIndex === 0) return text;
+  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
   return nodes;
 }
 
 function renderUpdateNotes(markdown: string) {
-  const blocks = parseSimpleMarkdown(markdown);
-  return (
-    <div className="space-y-2">
-      {blocks.map((block, index) => {
-        if (block.type === "heading") {
-          const HeadingTag = block.level <= 2 ? "h3" : "h4";
-          return (
-            <HeadingTag key={`heading-${index}`} className="text-sm font-semibold text-foreground">
-              {renderInlineMarkdown(block.text)}
-            </HeadingTag>
-          );
-        }
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const elements: ReactNode[] = [];
+  let codeLines: string[] | null = null;
+  let listType: "ul" | "ol" | null = null;
+  let listItems: string[] = [];
+  const flushList = (keySuffix: string | number) => {
+    if (!listType || listItems.length === 0) return;
+    if (listType === "ol") {
+      elements.push(
+        <ol key={`ol-${keySuffix}`} className="list-decimal pl-5 space-y-1">
+          {listItems.map((item, itemIdx) => (
+            <li key={itemIdx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ol>
+      );
+    } else {
+      elements.push(
+        <ul key={`ul-${keySuffix}`} className="list-disc pl-5 space-y-1">
+          {listItems.map((item, itemIdx) => (
+            <li key={itemIdx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>
+      );
+    }
+    listType = null;
+    listItems = [];
+  };
 
-        if (block.type === "orderedList") {
-          return (
-            <ol key={`list-${index}`} className="list-decimal pl-5 space-y-1">
-              {block.items.map((item, itemIndex) => (
-                <li key={`item-${index}-${itemIndex}`}>{renderInlineMarkdown(item)}</li>
-              ))}
-            </ol>
-          );
-        }
-
-        if (block.type === "unorderedList") {
-          return (
-            <ul key={`list-${index}`} className="list-disc pl-5 space-y-1">
-              {block.items.map((item, itemIndex) => (
-                <li key={`item-${index}-${itemIndex}`}>{renderInlineMarkdown(item)}</li>
-              ))}
-            </ul>
-          );
-        }
-
-        return (
-          <p key={`para-${index}`} className="whitespace-pre-line">
-            {renderInlineMarkdown(block.text)}
-          </p>
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const raw = lines[idx];
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      flushList(idx);
+      if (codeLines === null) {
+        codeLines = [];
+      } else {
+        elements.push(
+          <pre
+            key={`code-${idx}`}
+            className="p-2.5 rounded-lg bg-secondary text-xs font-mono overflow-x-auto"
+          >
+            {codeLines.join("\n")}
+          </pre>
         );
-      })}
-    </div>
-  );
+        codeLines = null;
+      }
+      continue;
+    }
+    if (codeLines !== null) {
+      codeLines.push(raw);
+      continue;
+    }
+    if (!line) {
+      flushList(idx);
+      continue;
+    }
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    if (heading) {
+      flushList(idx);
+      elements.push(
+        <h4 key={idx} className="text-sm font-semibold text-foreground pt-1">
+          {renderInlineMarkdown(heading[1])}
+        </h4>
+      );
+      continue;
+    }
+    const ordered = line.match(/^\d+\.\s+(.*)$/);
+    if (ordered) {
+      if (listType !== "ol") {
+        flushList(idx);
+        listType = "ol";
+      }
+      listItems.push(ordered[1]);
+      continue;
+    }
+    const unordered = line.match(/^[-*+]\s+(.*)$/);
+    if (unordered) {
+      if (listType !== "ul") {
+        flushList(idx);
+        listType = "ul";
+      }
+      listItems.push(unordered[1]);
+      continue;
+    }
+    flushList(idx);
+    elements.push(<p key={idx}>{renderInlineMarkdown(line)}</p>);
+  }
+  flushList("end");
+
+  if (codeLines && codeLines.length > 0) {
+    elements.push(
+      <pre
+        key="code-tail"
+        className="p-2.5 rounded-lg bg-secondary text-xs font-mono overflow-x-auto"
+      >
+        {codeLines.join("\n")}
+      </pre>
+    );
+  }
+
+  return <div className="space-y-1.5">{elements}</div>;
 }
 
 export function SettingsPage() {

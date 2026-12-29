@@ -5,20 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
 
-if (typeof ResizeObserver === "undefined") {
-  type ResizeObserverConstructor = new (
-    callback: ResizeObserverCallback
-  ) => ResizeObserver;
-  const MockResizeObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-  (globalThis as unknown as { ResizeObserver: ResizeObserverConstructor }).ResizeObserver =
-    MockResizeObserver as ResizeObserverConstructor;
-}
-
 vi.mock("../hooks/useSkills", () => ({
+  SKILLS_CATALOG_QUERY_KEY: ["skills", "catalog"],
   useSkills: () => ({
     data: [
       {
@@ -31,11 +19,6 @@ vi.mock("../hooks/useSkills", () => ({
       },
     ],
     isLoading: false,
-  }),
-  useInstallSkill: () => ({
-    mutateAsync: vi.fn(),
-    isPending: false,
-    variables: null,
   }),
 }));
 
@@ -68,7 +51,9 @@ vi.mock("../lib/toast", () => ({
   },
 }));
 
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (k: string) => k, i18n: { language: "en" } }) }));
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (k: string) => k, i18n: { language: "en" } }),
+}));
 
 vi.mock("@/lib/storage", () => ({
   addRecentInstallPath: vi.fn(),
@@ -107,11 +92,17 @@ describe("MarketplacePage", () => {
 
     const skillsTab = screen.getByRole("button", { name: "market.tabs.skills" });
     await user.click(skillsTab);
+    expect(screen.getByText("Test Skill")).not.toBeNull();
+    expect(screen.queryByText("Test Plugin")).toBeNull();
 
     const pluginsTab = screen.getByRole("button", { name: "market.tabs.plugins" });
     await user.click(pluginsTab);
+    expect(screen.queryByText("Test Skill")).toBeNull();
+    expect(screen.getByText("Test Plugin")).not.toBeNull();
 
     const allTab = screen.getByRole("button", { name: "market.tabs.all" });
     await user.click(allTab);
+    expect(screen.getByText("Test Skill")).not.toBeNull();
+    expect(screen.getByText("Test Plugin")).not.toBeNull();
   });
 });

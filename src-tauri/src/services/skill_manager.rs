@@ -1,5 +1,5 @@
 use crate::models::{Skill, LOCAL_REPOSITORY_URL};
-use crate::security::{calculate_checksum, scan_directory, scan_file, ScanOptions};
+use crate::security::{calculate_checksum, scan_directory, ScanOptions};
 use crate::services::agent_tools::AgentTool;
 use crate::services::link_fs;
 use crate::services::migration::{MigrationManager, SkillAdoptionSummary, ToolSkillDir};
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 pub struct SkillManager {
     db: Arc<Database>,
-    github: GitHubService,
+    github: Arc<GitHubService>,
     skills_dir: PathBuf,
     cleanup_done: AtomicBool,
     installing: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -642,11 +642,15 @@ fn resolve_update_install_paths(raw: &Path) -> (PathBuf, PathBuf) {
 
 impl SkillManager {
     pub fn new(db: Arc<Database>) -> Self {
+        Self::with_github(db, Arc::new(GitHubService::new()))
+    }
+
+    pub fn with_github(db: Arc<Database>, github: Arc<GitHubService>) -> Self {
         let skills_dir = Self::get_skills_directory();
 
         Self {
             db,
-            github: GitHubService::new(),
+            github,
             skills_dir,
             cleanup_done: AtomicBool::new(false),
             installing: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -800,32 +804,6 @@ impl SkillManager {
         Ok(report)
     }
 
-    /// 下载并分析 skill，返回文件内容和安全报告
-    pub async fn download_and_analyze(
-        &self,
-        skill: &mut Skill,
-    ) -> Result<(Vec<u8>, crate::models::SecurityReport)> {
-        let (owner, repo) = crate::models::Repository::from_github_url(&skill.repository_url)?;
-        let content = self
-            .github
-            .download_skill_markdown(&owner, &repo, &skill.file_path)
-            .await?;
-        let (name, description) = self
-            .github
-            .parse_skill_frontmatter(std::str::from_utf8(&content)?)?;
-        skill.name = name;
-        skill.description = description;
-        let locale = rust_i18n::locale();
-        let report = scan_file(
-            &String::from_utf8_lossy(&content),
-            "SKILL.md",
-            &locale,
-            ScanOptions::default(),
-        )?;
-        skill.checksum = Some(calculate_checksum(&content));
-        Ok((content, report))
-    }
-
     /// 安装 skill 到本地（旧入口，内部委托给 prepare + confirm）
     pub async fn install_skill(
         &self,
@@ -853,18 +831,14 @@ impl SkillManager {
         // 从数据库获取 skill
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         // 获取仓库记录
-        let repositories = self.db.get_repositories()?;
-        let repo = repositories
-            .iter()
-            .find(|r| r.url == skill.repository_url)
-            .context("REPOSITORY_NOT_FOUND")?
-            .clone();
+        let repo = self
+            .db
+            .get_repository_by_url(&skill.repository_url)?
+            .context("REPOSITORY_NOT_FOUND")?;
 
         // 确保仓库缓存存在
         let cache_path = if let Some(existing_cache_path) = &repo.cache_path {
@@ -924,13 +898,10 @@ impl SkillManager {
         // 子目录 skill 若直接记录仓库 HEAD，会与后续 check_skill_update 用的路径过滤结果
         // 不一致，导致永远报告有更新。此处只写入候选记录，confirm 成功后才更新安装记录；
         // 不可用时回退到 cached_repo_sha 自身。
-        let cached_repo_sha = {
-            let repos = self.db.get_repositories()?;
-            repos
-                .iter()
-                .find(|r| r.url == skill.repository_url)
-                .and_then(|r| r.cached_commit_sha.clone())
-        };
+        let cached_repo_sha = self
+            .db
+            .get_repository_by_url(&skill.repository_url)?
+            .and_then(|r| r.cached_commit_sha);
         if let Some(cached) = cached_repo_sha.as_deref() {
             let resolved = self
                 .resolve_path_aware_commit_sha(&skill.repository_url, &skill.file_path, cached)
@@ -942,9 +913,7 @@ impl SkillManager {
         self.db.save_skill_preparation(&skill)?;
         let mut active = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
         active.staging_path = skill.staging_path.clone();
         self.db.save_skill(&active)?;
@@ -1056,11 +1025,9 @@ impl SkillManager {
             return Ok(false);
         }
 
-        let mut skill = self
+        let skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         if skill.installed_commit_sha.as_deref() == Some(new_sha) {
@@ -1073,8 +1040,8 @@ impl SkillManager {
             skill.installed_commit_sha,
             new_sha
         );
-        skill.installed_commit_sha = Some(new_sha.to_string());
-        self.db.save_skill(&skill)?;
+        self.db
+            .update_skill_installed_commit_sha(skill_id, new_sha)?;
         Ok(true)
     }
 
@@ -1103,19 +1070,7 @@ impl SkillManager {
 
     /// 找到GitHub zipball解压后的根目录
     fn find_repo_root_in_cache(&self, extract_dir: &std::path::Path) -> Result<PathBuf> {
-        use anyhow::Context;
-
-        // GitHub zipball解压后会有一个 {owner}-{repo}-{commit}/ 目录
-        for entry in std::fs::read_dir(extract_dir).context("无法读取解压目录")? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                // 第一个目录就是仓库根目录
-                return Ok(path);
-            }
-        }
-
-        anyhow::bail!("REPOSITORY_ROOT_NOT_FOUND")
+        super::repo_cache::find_repo_root_with_error(extract_dir, "REPOSITORY_ROOT_NOT_FOUND")
     }
 
     /// 递归复制目录
@@ -1142,8 +1097,10 @@ impl SkillManager {
                 .context(format!("无法获取文件类型: {:?}", src_path))?;
 
             if file_type.is_symlink() {
-                log::warn!("跳过符号链接（源目录中不允许）: {:?}", src_path);
-                continue;
+                anyhow::bail!(
+                    "SECURITY_BLOCKED: 源目录包含符号链接，已拒绝复制: {:?}",
+                    src_path
+                );
             } else if file_type.is_dir() {
                 self.copy_dir_recursive(&src_path, &dst_path, counter)?;
             } else if file_type.is_file() {
@@ -1252,9 +1209,7 @@ impl SkillManager {
 
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         // 获取缓存中的技能路径（优先从 staging_path 读取，向后兼容 __cache__: 前缀）
@@ -1274,8 +1229,7 @@ impl SkillManager {
 
         // 优先使用 prepare 阶段写入的路径感知 SHA；缺失时回退到仓库 HEAD（向后兼容
         // 旧路径与未经过 prepare 的极端情况）。
-        let repositories = self.db.get_repositories()?;
-        let repo = repositories.iter().find(|r| r.url == skill.repository_url);
+        let repo = self.db.get_repository_by_url(&skill.repository_url)?;
         let candidate = self
             .db
             .get_skill_preparation(skill_id)?
@@ -1320,16 +1274,15 @@ impl SkillManager {
         let prepared = self.create_temp_install_dir(&install_base_dir, &skill_dir_name)?;
         let prepared_dir = prepared.path();
 
-        self.rescan_skill_directory_for_confirmation(&cache_dir, &skill.id, allow_partial_scan)?;
-
-        // 从缓存复制到目标路径
+        // 先复制到隔离临时目录，再对最终落盘内容执行单次安全门禁与基线计算，
+        // 避免复制前/复制后重复两遍全目录扫描；若扫描拦截则临时目录自动销毁且不触碰目标目录。
         log::info!(
             "Copying skill from cache {:?} to {:?}",
             cache_dir,
             prepared_dir
         );
         let mut files_copied = 0;
-        self.copy_dir_recursive(&cache_dir, &prepared_dir, &mut files_copied)?;
+        self.copy_dir_recursive(&cache_dir, prepared_dir, &mut files_copied)?;
 
         log::info!(
             "Copied {} files from cache to install directory",
@@ -1388,7 +1341,6 @@ impl SkillManager {
             self.db
                 .save_installed_skill_with_baseline(&skill, &baseline)?;
             super::skill_reports::refresh_cross_skill_reports(&self.db)?;
-            self.invalidate_installed_cache();
             let detail = if link_failures.is_empty() {
                 non_agent_tools
                     .iter()
@@ -1427,7 +1379,6 @@ impl SkillManager {
         super::skill_reports::refresh_cross_skill_reports(&self.db)?;
 
         log::info!("Skill installation confirmed: {}", skill.name);
-        self.invalidate_installed_cache();
         Ok(())
     }
 
@@ -1446,24 +1397,19 @@ impl SkillManager {
             anyhow::bail!("SKILL_INSTALL_IN_PROGRESS");
         }
 
-        let skill = self
+        let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         // 注意：不删除缓存中的文件，因为缓存是共享的仓库缓存
         // 只清除数据库中的准备阶段信息
-
-        let mut skill = skill;
         skill.staging_path = None;
         self.db.clear_skill_preparation(skill_id)?;
 
         self.db.save_skill(&skill)?;
 
         log::info!("Skill installation canceled: {}", skill.name);
-        self.invalidate_installed_cache();
         Ok(())
     }
 
@@ -1614,9 +1560,7 @@ impl SkillManager {
         // 从数据库获取 skill
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         let mut errors: Vec<String> = Vec::new();
@@ -1683,7 +1627,6 @@ impl SkillManager {
         // 部分失败时保留原元数据，否则残留文件会失去追踪，用户也无法重试卸载。
         if !errors.is_empty() {
             log::warn!("Skill uninstall completed with errors: {}", skill.name);
-            self.invalidate_installed_cache();
             anyhow::bail!("UNINSTALL_PARTIAL_FAILURE: {}", errors.join("; "))
         }
 
@@ -1700,7 +1643,6 @@ impl SkillManager {
         super::skill_reports::refresh_cross_skill_reports(&self.db)?;
 
         log::info!("Skill uninstalled successfully: {}", skill.name);
-        self.invalidate_installed_cache();
         Ok(())
     }
 
@@ -1712,9 +1654,7 @@ impl SkillManager {
         // 从数据库获取 skill
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         // 删除指定路径的文件：链接用 remove_dir_link，真实目录用 remove_dir_all
@@ -1742,7 +1682,6 @@ impl SkillManager {
                 skill.name,
                 path_to_remove
             );
-            self.invalidate_installed_cache();
             anyhow::bail!("UNINSTALL_PATH_PARTIAL_FAILURE: {}", errors.join("; "))
         }
 
@@ -1782,11 +1721,22 @@ impl SkillManager {
             skill.name,
             path_to_remove
         );
-        self.invalidate_installed_cache();
         Ok(())
     }
 
-    /// 获取所有 skills
+    /// 纯只读读取全部技能列表（零磁盘遍历与写库副作用，供热路径 IPC 使用）
+    pub fn get_all_skills_cached(&self) -> Result<Vec<Skill>> {
+        self.cleanup_stale_prepare_paths_once();
+        self.db.get_skills()
+    }
+
+    /// 纯只读读取已安装技能列表（零磁盘遍历与写库副作用，供热路径 IPC 使用）
+    pub fn get_installed_skills_cached(&self) -> Result<Vec<Skill>> {
+        self.cleanup_stale_prepare_paths_once();
+        self.db.get_installed_skills_only()
+    }
+
+    /// 获取所有 skills（含磁盘对账）
     pub fn get_all_skills(&self) -> Result<Vec<Skill>> {
         self.get_all_skills_from_dirs(&default_tool_skill_dirs())
     }
@@ -1909,10 +1859,6 @@ impl SkillManager {
         Ok(installed)
     }
 
-    fn invalidate_installed_cache(&self) {
-        // Installed skills are reconciled on every read; keep this hook for mutation call sites.
-    }
-
     fn refresh_installed_tool_links(&self) -> Result<usize> {
         let tool_dirs = default_tool_dirs();
         self.refresh_installed_tool_links_from_dirs(&tool_dirs)
@@ -1922,18 +1868,66 @@ impl SkillManager {
         &self,
         tool_dirs: &[(PathBuf, String)],
     ) -> Result<usize> {
-        let skills = self.db.get_skills()?;
-        let mut refreshed_count = 0usize;
+        let skills = self.db.get_installed_skills_only()?;
+        let mut updated_skills = Vec::new();
 
-        for skill in skills.into_iter().filter(|s| s.installed) {
+        for skill in skills {
             let refreshed = refresh_existing_tool_links_for_skill(&skill, tool_dirs);
             if installed_tool_state_changed(&skill, &refreshed) {
-                self.db.save_skill(&refreshed)?;
-                refreshed_count += 1;
+                updated_skills.push(refreshed);
             }
         }
 
+        let refreshed_count = updated_skills.len();
+        self.db.save_skills_batch(&updated_skills)?;
         Ok(refreshed_count)
+    }
+
+    /// 检查本地技能内容（SKILL.md 或目录内任意文件）是否相对基线发生变化，
+    /// 若变化或尚无基线则执行安全重扫并在扫描后锚定最新内容基线。
+    /// 返回 `Ok(false)` 表示目录路径非 UTF-8 应跳过该条目。
+    fn rescan_local_skill_if_content_changed(
+        &self,
+        skill: &mut Skill,
+        path: &Path,
+        checksum: &str,
+    ) -> Result<bool> {
+        let checksum_changed = skill.checksum.as_deref() != Some(checksum);
+        if checksum_changed {
+            skill.checksum = Some(checksum.to_string());
+        }
+        let current_manifest = super::content_manifest::manifest(path).ok();
+        let stored_baseline = self.db.get_skill_baseline(&skill.id).ok().flatten();
+        let directory_changed = match (&stored_baseline, &current_manifest) {
+            (Some(prev), Some(curr)) => prev != curr,
+            // 存量无基线技能必须先完成一次安全扫描再写入基线，防止锚定未经验证的 scripts 修改。
+            (None, Some(_)) => true,
+            // 目录清单计算失败（超限/特殊文件/不可读）时 fail-closed，强制执行安全重扫。
+            (_, None) => true,
+        };
+        if checksum_changed || directory_changed {
+            let Some(path_str) = path.to_str() else {
+                log::warn!("跳过非 UTF-8 路径: {:?}", path);
+                return Ok(false);
+            };
+            let locale = rust_i18n::locale();
+            let report = scan_directory(
+                path_str,
+                &skill.id,
+                &locale,
+                ScanOptions {
+                    skip_readme: false,
+                    ..Default::default()
+                },
+            )?;
+            Self::apply_scan_report(skill, &report);
+            if !report.partial_scan && !report.blocked {
+                if let Some(ref manifest) = current_manifest {
+                    let _ = self.db.save_skill_baseline(&skill.id, manifest);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn adopt_existing_skills_for_scan(
@@ -2199,13 +2193,6 @@ impl SkillManager {
                                     }
                                 }
 
-                                // 更新 checksum（基于 SKILL.md 内容）
-                                let checksum_changed =
-                                    existing_skill.checksum.as_deref() != Some(checksum.as_str());
-                                if checksum_changed {
-                                    existing_skill.checksum = Some(checksum.clone());
-                                }
-
                                 // 仅对本地导入的技能（repository_url == local）更新 name/description/file_path
                                 // 避免覆盖市场技能的元数据来源（仓库扫描/市场配置）
                                 if existing_skill.repository_url == LOCAL_REPOSITORY_URL {
@@ -2214,27 +2201,12 @@ impl SkillManager {
                                     existing_skill.file_path = local_path_str.clone();
                                 }
 
-                                // 仅在 checksum 变化时重新扫描，避免每次扫描全量安全检查的性能开销
-                                if checksum_changed {
-                                    let path_str = match path.to_str() {
-                                        Some(s) => s,
-                                        None => {
-                                            log::warn!("跳过非 UTF-8 路径: {:?}", path);
-                                            continue;
-                                        }
-                                    };
-                                    let locale = rust_i18n::locale();
-                                    let report = scan_directory(
-                                        path_str,
-                                        &existing_skill.id,
-                                        &locale,
-                                        ScanOptions {
-                                            skip_readme: false,
-                                            ..Default::default()
-                                        },
-                                    )?;
-
-                                    Self::apply_scan_report(&mut existing_skill, &report);
+                                if !self.rescan_local_skill_if_content_changed(
+                                    &mut existing_skill,
+                                    &path,
+                                    &checksum,
+                                )? {
+                                    continue;
                                 }
 
                                 self.db.save_skill(&existing_skill)?;
@@ -2261,8 +2233,6 @@ impl SkillManager {
                                     existing_skill.local_path,
                                     path
                                 );
-                                let checksum_changed =
-                                    existing_skill.checksum.as_deref() != Some(checksum.as_str());
                                 existing_skill.local_path = Some(local_path_str.clone());
                                 existing_skill.local_paths = Some(vec![local_path_str.clone()]);
                                 existing_skill.source_path = Some(local_path_str.clone());
@@ -2272,26 +2242,12 @@ impl SkillManager {
                                 existing_skill.description = skill_description;
                                 existing_skill.file_path = local_path_str.clone();
 
-                                if checksum_changed {
-                                    existing_skill.checksum = Some(checksum);
-                                    let path_str = match path.to_str() {
-                                        Some(s) => s,
-                                        None => {
-                                            log::warn!("跳过非 UTF-8 路径: {:?}", path);
-                                            continue;
-                                        }
-                                    };
-                                    let locale = rust_i18n::locale();
-                                    let report = scan_directory(
-                                        path_str,
-                                        &existing_skill.id,
-                                        &locale,
-                                        ScanOptions {
-                                            skip_readme: false,
-                                            ..Default::default()
-                                        },
-                                    )?;
-                                    Self::apply_scan_report(&mut existing_skill, &report);
+                                if !self.rescan_local_skill_if_content_changed(
+                                    &mut existing_skill,
+                                    &path,
+                                    &checksum,
+                                )? {
+                                    continue;
                                 }
 
                                 self.db.save_skill(&existing_skill)?;
@@ -2317,18 +2273,23 @@ impl SkillManager {
                                     existing_skill.local_path,
                                     path
                                 );
-                                // Checksum unchanged (matched by checksum), skip full security rescan
                                 existing_skill.local_path = Some(local_path_str.clone());
                                 existing_skill.local_paths = Some(vec![local_path_str.clone()]);
                                 existing_skill.source_path = Some(local_path_str.clone());
                                 existing_skill.installed = true;
                                 existing_skill.installed_at = Some(Utc::now());
-                                existing_skill.checksum = Some(checksum);
                                 existing_skill.name = skill_name;
                                 existing_skill.description = skill_description;
                                 existing_skill.file_path = local_path_str.clone();
 
-                                // Checksum matched → content unchanged, reuse existing security report
+                                if !self.rescan_local_skill_if_content_changed(
+                                    &mut existing_skill,
+                                    &path,
+                                    &checksum,
+                                )? {
+                                    continue;
+                                }
+
                                 self.db.save_skill(&existing_skill)?;
                                 scanned_skills.push(existing_skill);
                                 continue;
@@ -2363,7 +2324,7 @@ impl SkillManager {
                                 report.scanned_files
                             );
 
-                            // 创建 skill 对象（使用之前解析的元数据）
+                            let stored_report = report.without_scanned_file_list();
                             let local_path_str = path.to_string_lossy().to_string();
                             let linked_tools = scan_dir_tool.iter().cloned().collect::<Vec<_>>();
                             let skill = Skill {
@@ -2380,10 +2341,10 @@ impl SkillManager {
                                 local_path: Some(local_path_str.clone()),
                                 local_paths: Some(vec![local_path_str.clone()]),
                                 checksum: Some(checksum),
-                                security_score: Some(report.score),
-                                security_issues: Some(report.issues.clone()),
-                                security_level: Some(report.level.as_str().to_string()),
-                                security_report: Some(report.clone()),
+                                security_score: Some(stored_report.score),
+                                security_issues: Some(stored_report.issues.clone()),
+                                security_level: Some(stored_report.level.as_str().to_string()),
+                                security_report: Some(stored_report),
                                 scanned_at: Some(Utc::now()),
                                 installed_commit_sha: None,
                                 source_path: Some(local_path_str),
@@ -2392,8 +2353,12 @@ impl SkillManager {
                                 staging_path: None,
                             };
 
-                            // 保存到数据库
-                            self.db.save_skill(&skill)?;
+                            if let Ok(manifest) = super::content_manifest::manifest(&path) {
+                                self.db
+                                    .save_installed_skill_with_baseline(&skill, &manifest)?;
+                            } else {
+                                self.db.save_skill(&skill)?;
+                            }
                             imported_skills.push(skill.clone());
                             scanned_skills.push(skill);
 
@@ -2548,7 +2513,7 @@ impl SkillManager {
                 if updated
                     .source_path
                     .as_ref()
-                    .map_or(true, |sp| !PathBuf::from(sp).exists())
+                    .is_none_or(|sp| !PathBuf::from(sp).exists())
                 {
                     // 保留原 source_path 不自动迁移，标记为需要用户同步
                     log::warn!(
@@ -2576,8 +2541,8 @@ impl SkillManager {
     #[cfg(test)]
     fn detect_local_modifications(
         &self,
-        installed_dir: &PathBuf,
-        cached_dir: &PathBuf,
+        installed_dir: &Path,
+        cached_dir: &Path,
     ) -> Result<Vec<String>> {
         Ok(super::content_manifest::changes(
             &super::content_manifest::manifest(cached_dir)?,
@@ -2617,9 +2582,7 @@ impl SkillManager {
         // 获取技能信息
         let skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         if !skill.installed {
@@ -2627,12 +2590,10 @@ impl SkillManager {
         }
 
         // 获取仓库记录
-        let repositories = self.db.get_repositories()?;
-        let _repo = repositories
-            .iter()
-            .find(|r| r.url == skill.repository_url)
-            .context("REPOSITORY_NOT_FOUND")?
-            .clone();
+        let _repo = self
+            .db
+            .get_repository_by_url(&skill.repository_url)?
+            .context("REPOSITORY_NOT_FOUND")?;
 
         // 重新下载仓库到新的临时缓存（staging）
         log::info!("下载最新版本到 staging 目录");
@@ -2750,17 +2711,13 @@ impl SkillManager {
         invalidate_skill_md_checksum_cache();
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
         if !skill.installed {
             anyhow::bail!("SKILL_NOT_INSTALLED");
         }
         let staging = resolve_staging_dir(&skill).context("技能尚未准备更新")?;
         let staging = ensure_staging_path_is_contained(&staging)?;
-        // No mutation of the active installation may precede the security gate.
-        self.rescan_skill_directory_for_confirmation(&staging, &skill.id, allow_partial_scan)?;
         if !force_overwrite && !self.installed_modifications(&skill)?.is_empty() {
             anyhow::bail!("LOCAL_MODIFICATIONS: 请确认覆盖本地修改或无法核实的旧版本");
         }
@@ -2786,6 +2743,7 @@ impl SkillManager {
             .to_string_lossy();
         let prepared = self.create_temp_install_dir(parent, &name)?;
         self.copy_dir_recursive(&staging, prepared.path(), &mut 0)?;
+        // copy_dir_recursive 已拒绝符号链接；在隔离临时目录内完成单次安全门禁与基线计算后再原子替换目标目录。
         let report = self.rescan_skill_directory_for_confirmation(
             prepared.path(),
             &skill.id,
@@ -2847,7 +2805,6 @@ impl SkillManager {
         if let Err(error) = cleanup_update_staging(&staging, &skill.id) {
             log::warn!("更新已完成，暂存清理失败: {error}");
         }
-        self.invalidate_installed_cache();
         if let Err(error) = super::skill_reports::refresh_cross_skill_reports(&self.db) {
             log::warn!("更新已完成，关联报告刷新失败: {error}");
         }
@@ -2862,9 +2819,7 @@ impl SkillManager {
 
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         let Some(staging_dir) = resolve_staging_dir(&skill) else {
@@ -2903,9 +2858,7 @@ impl SkillManager {
     pub fn sync_skill_to_tools(&self, skill_id: &str, target_tools: Vec<String>) -> Result<()> {
         let mut skill = self
             .db
-            .get_skills()?
-            .into_iter()
-            .find(|s| s.id == skill_id)
+            .get_skill_by_id(skill_id)?
             .context("SKILL_NOT_FOUND")?;
 
         // 本地技能自动提升：复制到通用目录，原位置替换为 Junction
@@ -2917,7 +2870,7 @@ impl SkillManager {
                 .clone();
             let original = PathBuf::from(&original_path);
             let dir_name = original.file_name().context("INVALID_SKILL_DIR_NAME")?;
-            let common_dir = self.skills_dir.join(&dir_name);
+            let common_dir = self.skills_dir.join(dir_name);
 
             // 确保通用目录的父目录存在
             std::fs::create_dir_all(&self.skills_dir).context("无法创建通用技能目录")?;
@@ -3078,7 +3031,6 @@ impl SkillManager {
         self.db.save_skill(&reconciled)?;
 
         log::info!("Synced skill '{}' to tools: {:?}", skill.name, target_tools);
-        self.invalidate_installed_cache();
         if link_failures.is_empty() {
             Ok(())
         } else {
@@ -3091,8 +3043,7 @@ impl SkillManager {
 
     /// 为所有已安装 skill 批量同步到指定工具（含本地技能）
     pub fn sync_all_skills_to_tools(&self, target_tools: Vec<String>) -> Result<()> {
-        let skills = self.db.get_skills()?;
-        let managed: Vec<_> = skills.into_iter().filter(|s| s.installed).collect();
+        let managed = self.db.get_installed_skills_only()?;
 
         let mut errors = Vec::new();
         for skill in managed {
@@ -4667,5 +4618,28 @@ mod review_regressions {
             std::fs::remove_dir_all(backup_root).unwrap();
             assert!(db.get_skill_baseline(&skill.id).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn copy_dir_recursive_rejects_symlinks() {
+        let (temp, _db, manager, _skill) = fixture();
+        let src = temp.path().join("src_skill");
+        let dst = temp.path().join("dst_skill");
+        std::fs::create_dir_all(&src).unwrap();
+        let target_file = temp.path().join("secret.txt");
+        std::fs::write(&target_file, "secret").unwrap();
+        let link_path = src.join("link.txt");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target_file, &link_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target_file, &link_path).is_ok();
+        if !created {
+            return;
+        }
+        let mut counter = 0;
+        let err = manager
+            .copy_dir_recursive(&src, &dst, &mut counter)
+            .unwrap_err();
+        assert!(err.to_string().contains("SECURITY_BLOCKED"));
     }
 }

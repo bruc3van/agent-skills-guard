@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { SKILLS_CATALOG_QUERY_KEY } from "./useSkills";
 
 export function useRepositories() {
   return useQuery({
@@ -15,7 +16,7 @@ export function useAddRepository() {
   return useMutation({
     mutationFn: ({ url, name }: { url: string; name: string }) => api.addRepository(url, name),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
     },
   });
 }
@@ -26,8 +27,8 @@ export function useDeleteRepository() {
   return useMutation({
     mutationFn: (repoId: string) => api.deleteRepository(repoId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
-      queryClient.invalidateQueries({ queryKey: ["skills"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
+      queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
       queryClient.invalidateQueries({ queryKey: ["plugins"] });
     },
   });
@@ -39,10 +40,10 @@ export function useScanRepository() {
   return useMutation({
     mutationFn: (repoId: string) => api.scanRepository(repoId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["skills"] });
+      queryClient.invalidateQueries({ queryKey: SKILLS_CATALOG_QUERY_KEY, exact: true });
       queryClient.invalidateQueries({ queryKey: ["plugins"] });
-      queryClient.invalidateQueries({ queryKey: ["repositories"] });
-      queryClient.invalidateQueries({ queryKey: ["cache-stats"] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"], exact: true });
+      queryClient.invalidateQueries({ queryKey: ["cache-stats"], exact: true });
     },
   });
 }

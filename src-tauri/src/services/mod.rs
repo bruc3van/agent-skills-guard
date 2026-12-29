@@ -1,6 +1,7 @@
 pub mod agent_tools;
 pub mod claude_cli;
 pub mod database;
+pub mod featured_yaml;
 pub mod github;
 pub mod link_fs;
 pub mod local_cli_scanner;
@@ -8,6 +9,8 @@ pub mod local_cli_updater;
 pub mod migration;
 pub mod package_name;
 pub mod plugin_manager;
+pub mod process;
+pub mod repo_cache;
 pub mod skill_manager;
 pub mod skill_reports;
 pub mod windows_command;

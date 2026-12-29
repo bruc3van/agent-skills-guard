@@ -1,8 +1,7 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle, Activity, Clock } from "lucide-react";
-import { formatDistanceToNow } from "date-fns";
-import { zhCN, enUS } from "date-fns/locale";
+import { formatRelativeTime } from "@/lib/date";
 
 interface ScanStatusCardProps {
   lastScanTime: Date | null;
@@ -35,10 +34,7 @@ export const ScanStatusCard = React.memo(function ScanStatusCard({
   const noIssueLabel = fileProgressDisplay ? t("overview.scanStatus.files") : countLabel;
   const showIndeterminate = isScanning && (totalCount === 0 || scannedCount === 0);
 
-  const formatRelativeTime = (date: Date) => {
-    const locale = i18n.language === "zh" ? zhCN : enUS;
-    return formatDistanceToNow(date, { addSuffix: true, locale });
-  };
+  const renderRelativeTime = (date: Date) => formatRelativeTime(date, i18n.language);
 
   const getStatusInfo = () => {
     if (isScanning) return { color: "text-blue-500", bg: "bg-blue-500", label: "scanning" };
@@ -69,7 +65,7 @@ export const ScanStatusCard = React.memo(function ScanStatusCard({
                 {t("overview.scanStatus.lastScan")}
               </div>
               <div className={`text-sm font-semibold ${status.color}`}>
-                {lastScanTime ? formatRelativeTime(lastScanTime) : t("overview.scanStatus.never")}
+                {lastScanTime ? renderRelativeTime(lastScanTime) : t("overview.scanStatus.never")}
               </div>
             </div>
           </div>

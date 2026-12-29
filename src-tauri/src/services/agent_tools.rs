@@ -75,43 +75,6 @@ impl AgentTool {
             Self::OpenCode,
         ]
     }
-
-    /// 从技能目录路径反推所属工具
-    pub fn from_skills_dir(path: &std::path::Path) -> Option<Self> {
-        for tool in Self::all() {
-            if let Some(dir) = tool.default_skills_dir() {
-                if path == dir {
-                    return Some(tool);
-                }
-            }
-        }
-        None
-    }
-
-    /// 检测本机已存在（父目录存在）的工具，仅用于 UI 默认勾选
-    pub fn detect_present_tools() -> Vec<Self> {
-        let home = match dirs::home_dir() {
-            Some(h) => h,
-            None => return vec![Self::Agents],
-        };
-
-        let mut present = vec![Self::Agents];
-
-        if home.join(".claude").exists() {
-            present.push(Self::ClaudeCode);
-        }
-        if home.join(".codex").exists() {
-            present.push(Self::Codex);
-        }
-        if home.join(".gemini").exists() {
-            present.push(Self::Antigravity);
-        }
-        if home.join(".config").join("opencode").exists() {
-            present.push(Self::OpenCode);
-        }
-
-        present
-    }
 }
 
 /// 工具信息（用于前端展示）

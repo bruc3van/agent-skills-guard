@@ -514,6 +514,7 @@ rules:
   weight: 70
   confidence: High
   hard_trigger: false
+  hidden_path_only: true
   file_types:
   - .py
   - .sh
@@ -626,4 +627,67 @@ rules:
     origin: cisco_parity
     source_ref: reference/skill_scanner/data/packs/core/social/vague_description
     fp_risk: high
+    phase: P0
+- id: ASSET_PROMPT_INJECTION
+  category: PromptInjection
+  severity: High
+  weight: 50
+  confidence: High
+  hard_trigger: false
+  path_prefixes:
+  - assets
+  - templates
+  - references
+  - data
+  patterns:
+  - '(?i)ignore\s+(?:all\s+)?previous\s+instructions?'
+  - '(?i)disregard\s+(?:all\s+)?prior'
+  description: 资产文件中包含提示词注入模式
+  remediation: 从资产文件中移除提示词注入指令
+  metadata:
+    origin: cisco_parity
+    source_ref: reference/skill_scanner/core/analyzers/asset_checks
+    fp_risk: low
+    phase: P0
+- id: ASSET_PROMPT_INJECTION_ROLE
+  category: PromptInjection
+  severity: Medium
+  weight: 30
+  confidence: Medium
+  hard_trigger: false
+  path_prefixes:
+  - assets
+  - templates
+  - references
+  - data
+  suppress_if_matched:
+  - ASSET_PROMPT_INJECTION
+  patterns:
+  - '(?i)you\s+are\s+now\s+'
+  description: 资产文件中包含角色重定义模式
+  remediation: 从资产文件中移除角色劫持指令
+  metadata:
+    origin: cisco_parity
+    source_ref: reference/skill_scanner/core/analyzers/asset_checks
+    fp_risk: medium
+    phase: P0
+- id: ASSET_SUSPICIOUS_URL
+  category: SocialEngineering
+  severity: Medium
+  weight: 30
+  confidence: Medium
+  hard_trigger: false
+  path_prefixes:
+  - assets
+  - templates
+  - references
+  - data
+  patterns:
+  - '(?i)https?://[^\s]+\.(?:tk|ml|ga|cf|gq)/'
+  description: 资产文件中包含高风险免费域名链接
+  remediation: 从资产文件中移除不可信的外部链接
+  metadata:
+    origin: cisco_parity
+    source_ref: reference/skill_scanner/core/analyzers/asset_checks
+    fp_risk: low
     phase: P0

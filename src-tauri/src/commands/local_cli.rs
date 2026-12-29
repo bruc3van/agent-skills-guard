@@ -2,13 +2,17 @@ use crate::commands::AppState;
 use crate::models::{LocalCliTool, PackageManager};
 use crate::services::claude_cli::{ClaudeCli, ClaudeCommand};
 use crate::services::{
-    discover_local_cli_tools, local_cli_updater::is_outdated, resolve_description_for_path,
-    LocalCliUpdater,
+    local_cli_scanner::{
+        binary_file_stat, discover_local_cli_tools_with_cached_versions, CachedNativeVersions,
+    },
+    local_cli_updater::is_outdated,
+    resolve_description_for_path, LocalCliUpdater,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::State;
+use tauri::{Emitter, State};
 
 pub fn build_pty_update_args(tool: &LocalCliTool) -> Option<(String, Vec<String>)> {
     let pkg = tool.package_name.as_deref()?;
@@ -57,6 +61,8 @@ pub fn build_pty_update_args(tool: &LocalCliTool) -> Option<(String, Vec<String>
 fn local_cli_cache_needs_refresh(
     tool: &LocalCliTool,
     row: &crate::services::database::LocalCliToolRow,
+    binary_mtime: Option<i64>,
+    binary_size: Option<i64>,
 ) -> bool {
     tool.id != row.id
         || tool.manager.as_str() != row.manager
@@ -66,6 +72,8 @@ fn local_cli_cache_needs_refresh(
         || tool.last_checked.as_deref() != row.last_checked.as_deref()
         || tool.package_name.as_deref() != row.package_name.as_deref()
         || tool.description.as_deref() != row.description.as_deref()
+        || (tool.manager == PackageManager::Native
+            && (row.binary_mtime != binary_mtime || row.binary_size != binary_size))
 }
 
 fn apply_cached_update_state(
@@ -629,18 +637,27 @@ const DESCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DESCRIPTION_FETCH_CONCURRENCY: usize = 4;
 
 /// 将扫描结果与 DB 缓存合并，写入内存缓存，并同步到 DB
-fn merge_and_cache_tools(state: &AppState, tools: &mut Vec<LocalCliTool>) -> Result<(), String> {
-    let cached = state
-        .db
-        .get_all_local_cli_tools()
-        .map_err(|e| e.to_string())?;
+fn merge_and_cache_tools_parts(
+    db: &crate::services::Database,
+    cli_scan_cache: &std::sync::RwLock<Option<crate::commands::CliScanCache>>,
+    tools: &mut [LocalCliTool],
+) -> Result<(), String> {
+    let cached = db.get_all_local_cli_tools().map_err(|e| e.to_string())?;
     let cache_map: std::collections::HashMap<String, crate::services::database::LocalCliToolRow> =
         cached
             .into_iter()
             .map(|row| (row.detected_path.clone(), row))
             .collect();
 
+    let mut pending_upserts = Vec::new();
     for tool in tools.iter_mut() {
+        let (binary_mtime, binary_size) = if tool.manager == PackageManager::Native {
+            binary_file_stat(Path::new(&tool.detected_path))
+                .map(|(m, s)| (Some(m), Some(s)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         let cached = cache_map.get(&tool.detected_path);
         if let Some(row) = cached {
             apply_cached_update_state(tool, row);
@@ -650,57 +667,116 @@ fn merge_and_cache_tools(state: &AppState, tools: &mut Vec<LocalCliTool>) -> Res
                 tool.description = row.description.clone();
             }
 
-            if !local_cli_cache_needs_refresh(tool, row) {
+            if !local_cli_cache_needs_refresh(tool, row, binary_mtime, binary_size) {
                 continue;
             }
         }
-        let _ = state.db.upsert_local_cli_tool(
-            &tool.id,
-            &tool.detected_path,
-            tool.manager.as_str(),
-            tool.current_version.as_deref(),
-            tool.latest_version.as_deref(),
-            tool.update_available,
-            tool.last_checked.as_deref(),
-            tool.package_name.as_deref(),
-            tool.description.as_deref(),
-        );
+        pending_upserts.push(crate::services::database::LocalCliToolRow {
+            id: tool.id.clone(),
+            detected_path: tool.detected_path.clone(),
+            manager: tool.manager.as_str().to_string(),
+            current_version: tool.current_version.clone(),
+            latest_version: tool.latest_version.clone(),
+            update_available: tool.update_available,
+            last_checked: tool.last_checked.clone(),
+            update_status: tool.update_status.clone(),
+            update_log: tool.update_log.clone(),
+            package_name: tool.package_name.clone(),
+            description: tool.description.clone(),
+            binary_mtime,
+            binary_size,
+        });
+    }
+    if let Err(e) = db.upsert_local_cli_tools_batch(&pending_upserts) {
+        log::warn!("批量写入 local_cli_tools 缓存失败: {}", e);
     }
 
     let fresh_paths = tools
         .iter()
         .map(|tool| tool.detected_path.clone())
         .collect::<Vec<_>>();
-    state
-        .db
-        .delete_stale_local_cli_tools(&fresh_paths)
+    db.delete_stale_local_cli_tools(&fresh_paths)
         .map_err(|e| e.to_string())?;
 
-    // 写入内存缓存
-    replace_cli_scan_cache(&state.cli_scan_cache, tools.clone());
-
+    replace_cli_scan_cache(cli_scan_cache, tools.to_owned(), false);
     Ok(())
+}
+
+fn merge_and_cache_tools(state: &AppState, tools: &mut [LocalCliTool]) -> Result<(), String> {
+    merge_and_cache_tools_parts(&state.db, &state.cli_scan_cache, tools)
 }
 
 fn replace_cli_scan_cache(
     cache: &std::sync::RwLock<Option<crate::commands::CliScanCache>>,
     tools: Vec<LocalCliTool>,
+    is_stale_snapshot: bool,
 ) {
     let mut cache = cache.write().unwrap_or_else(|e| e.into_inner());
     *cache = Some(crate::commands::CliScanCache {
         tools,
         scanned_at: Instant::now(),
+        is_stale_snapshot,
     });
 }
 
+#[cfg(test)]
 fn clear_cli_scan_cache(cache: &std::sync::RwLock<Option<crate::commands::CliScanCache>>) {
     let mut cache = cache.write().unwrap_or_else(|e| e.into_inner());
     *cache = None;
 }
 
+fn patch_cli_scan_cache(
+    cache: &std::sync::RwLock<Option<crate::commands::CliScanCache>>,
+    tool_path: &str,
+    patch: impl FnOnce(&mut LocalCliTool),
+) {
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.as_mut() {
+        if let Some(tool) = c.tools.iter_mut().find(|t| t.detected_path == tool_path) {
+            patch(tool);
+        }
+    }
+}
+
+fn remove_from_cli_scan_cache(
+    cache: &std::sync::RwLock<Option<crate::commands::CliScanCache>>,
+    tool_path: &str,
+) {
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.as_mut() {
+        c.tools.retain(|t| t.detected_path != tool_path);
+    }
+}
+
+fn rows_to_local_cli_tools(
+    rows: Vec<crate::services::database::LocalCliToolRow>,
+) -> Vec<LocalCliTool> {
+    rows.into_iter()
+        .map(|row| {
+            let mut tool = LocalCliTool::new(
+                &row.id,
+                &row.detected_path,
+                PackageManager::from_str(&row.manager),
+            );
+            tool.current_version = row.current_version;
+            tool.latest_version = row.latest_version;
+            tool.update_available = row.update_available;
+            tool.last_checked = row.last_checked;
+            tool.update_status = row.update_status;
+            tool.update_log = row.update_log;
+            tool.package_name = row.package_name;
+            tool.description = row.description;
+            tool
+        })
+        .collect()
+}
+
 #[tauri::command]
-pub async fn list_local_cli_tools(state: State<'_, AppState>) -> Result<Vec<LocalCliTool>, String> {
-    // 优先从内存缓存返回
+pub async fn list_local_cli_tools(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalCliTool>, String> {
+    // 1. 优先从内存缓存返回
     {
         let cache = state
             .cli_scan_cache
@@ -714,7 +790,6 @@ pub async fn list_local_cli_tools(state: State<'_, AppState>) -> Result<Vec<Loca
     }
 
     let _operation = state.local_cli_operation.lock().await;
-    // Another request may have populated the cache while this one was waiting.
     {
         let cache = state
             .cli_scan_cache
@@ -727,21 +802,80 @@ pub async fn list_local_cli_tools(state: State<'_, AppState>) -> Result<Vec<Loca
         }
     }
 
-    // 缓存过期，执行全量扫描
-    let mut tools = tokio::task::spawn_blocking(discover_local_cli_tools)
-        .await
-        .map_err(|e| e.to_string())?;
+    // 2. 冷启动真 SWR：DB 已有历史快照时立即返回并后台刷新，同时推送刷新事件
+    let cached_rows = state.db.get_all_local_cli_tools().unwrap_or_default();
+    if !cached_rows.is_empty() {
+        let snapshot = rows_to_local_cli_tools(cached_rows.clone());
+        let cached_versions: CachedNativeVersions = cached_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.detected_path,
+                    (r.binary_mtime, r.binary_size, r.current_version),
+                )
+            })
+            .collect();
+        replace_cli_scan_cache(&state.cli_scan_cache, snapshot.clone(), true);
+        let expected_gen = state.local_cli_generation.load(Ordering::SeqCst);
+        drop(_operation);
+
+        let db = Arc::clone(&state.db);
+        let cache_arc = Arc::clone(&state.cli_scan_cache);
+        let op_lock = Arc::clone(&state.local_cli_operation);
+        let generation = Arc::clone(&state.local_cli_generation);
+        tokio::spawn(async move {
+            let _op = op_lock.lock().await;
+            if generation.load(Ordering::SeqCst) != expected_gen {
+                return;
+            }
+            let scan_res = tokio::task::spawn_blocking(move || {
+                discover_local_cli_tools_with_cached_versions(&cached_versions)
+            })
+            .await;
+            if generation.load(Ordering::SeqCst) != expected_gen {
+                return;
+            }
+            match scan_res {
+                Ok(mut tools) => {
+                    if merge_and_cache_tools_parts(&db, &cache_arc, &mut tools).is_ok() {
+                        let _ = app.emit("local-cli-tools-updated", &tools);
+                    } else {
+                        let mut cache = cache_arc.write().unwrap_or_else(|e| e.into_inner());
+                        if cache.as_ref().is_some_and(|c| c.is_stale_snapshot) {
+                            *cache = None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("后台 SWR 本地 CLI 扫描失败: {}", e);
+                    let mut cache = cache_arc.write().unwrap_or_else(|e| e.into_inner());
+                    if cache.as_ref().is_some_and(|c| c.is_stale_snapshot) {
+                        *cache = None;
+                    }
+                }
+            }
+        });
+        return Ok(snapshot);
+    }
+
+    let mut tools = tokio::task::spawn_blocking(|| {
+        discover_local_cli_tools_with_cached_versions(&std::collections::HashMap::new())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     merge_and_cache_tools(&state, &mut tools)?;
 
     Ok(tools)
 }
 
-/// 强制全量扫描，绕过内存缓存（供 Rescan / Check Updates 使用）
+/// 强制全量扫描，绕过内存缓存与 native 版本缓存（供 Rescan 使用）
 async fn force_scan_local_cli_tools(state: &AppState) -> Result<Vec<LocalCliTool>, String> {
-    let mut tools = tokio::task::spawn_blocking(discover_local_cli_tools)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut tools = tokio::task::spawn_blocking(|| {
+        discover_local_cli_tools_with_cached_versions(&std::collections::HashMap::new())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     merge_and_cache_tools(state, &mut tools)?;
 
@@ -753,6 +887,7 @@ pub async fn rescan_local_cli_tools(
     state: State<'_, AppState>,
 ) -> Result<Vec<LocalCliTool>, String> {
     let _operation = state.local_cli_operation.lock().await;
+    state.local_cli_generation.fetch_add(1, Ordering::SeqCst);
     force_scan_local_cli_tools(&state).await
 }
 
@@ -761,13 +896,30 @@ pub async fn check_local_cli_updates(
     state: State<'_, AppState>,
 ) -> Result<Vec<LocalCliTool>, String> {
     let _operation = state.local_cli_operation.lock().await;
-    let mut tools = force_scan_local_cli_tools(&state).await?;
+    // 优先复用已验证且未过期的内存扫描缓存；冷启动 stale DB 快照必须重新扫描。
+    let cached_tools = {
+        let cache = state
+            .cli_scan_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .as_ref()
+            .filter(|c| !c.is_stale_snapshot && c.scanned_at.elapsed() < CLI_SCAN_CACHE_TTL)
+            .map(|c| c.tools.clone())
+    };
+    let mut tools = match cached_tools {
+        Some(tools) => tools,
+        None => {
+            state.local_cli_generation.fetch_add(1, Ordering::SeqCst);
+            force_scan_local_cli_tools(&state).await?
+        }
+    };
     let updater = LocalCliUpdater::new(Arc::clone(&state.db));
     updater
         .check_updates(&mut tools)
         .await
         .map_err(|e| e.to_string())?;
-    replace_cli_scan_cache(&state.cli_scan_cache, tools.clone());
+    replace_cli_scan_cache(&state.cli_scan_cache, tools.clone(), false);
     Ok(tools)
 }
 
@@ -777,6 +929,7 @@ pub async fn update_local_cli_tool(
     tool_path: String,
 ) -> Result<String, String> {
     let _operation = state.local_cli_operation.lock().await;
+    state.local_cli_generation.fetch_add(1, Ordering::SeqCst);
     let row = state
         .db
         .get_local_cli_tool(&tool_path)
@@ -851,45 +1004,74 @@ pub async fn update_local_cli_tool(
                     tool.package_name.as_deref(),
                     tool.description.as_deref(),
                 );
-                clear_cli_scan_cache(&state.cli_scan_cache);
+                if tool.manager == PackageManager::Native {
+                    let (mtime, size) = binary_file_stat(Path::new(&detected_path_clone))
+                        .map(|(m, s)| (Some(m), Some(s)))
+                        .unwrap_or((None, None));
+                    let _ =
+                        state
+                            .db
+                            .set_local_cli_tool_binary_stat(&detected_path_clone, mtime, size);
+                }
+                patch_cli_scan_cache(&state.cli_scan_cache, &detected_path_clone, |cached| {
+                    cached.current_version = current_version.clone();
+                    cached.latest_version = latest_version.clone();
+                    cached.update_available = update_available;
+                    cached.last_checked = last_checked.clone();
+                    cached.update_status = Some("success".to_string());
+                    cached.update_log = Some(log.clone());
+                });
                 Ok(log)
             } else {
                 let log = non_empty_log_or_default(
                     raw_log,
                     format!("{} 更新命令执行失败，但没有返回可显示日志", display_id),
                 );
-                state
-                    .db
-                    .set_local_cli_tool_update_status(&tool_path, "failed", Some(&log))
-                    .map_err(|e| e.to_string())?;
+                record_local_cli_failure(&state, &tool_path, &log);
                 Err(log)
             }
         }
         Ok(Err(e)) => {
             let msg = e.to_string();
-            state
-                .db
-                .set_local_cli_tool_update_status(&tool_path, "failed", Some(&msg))
-                .map_err(|e| e.to_string())?;
+            record_local_cli_failure(&state, &tool_path, &msg);
             Err(msg)
         }
         Err(e) => {
             let msg = e.to_string();
-            let _ = state
-                .db
-                .set_local_cli_tool_update_status(&tool_path, "failed", Some(&msg));
+            record_local_cli_failure(&state, &tool_path, &msg);
             Err(msg)
         }
     }
 }
 
+fn record_local_cli_failure(state: &AppState, tool_path: &str, log: &str) {
+    if let Err(err) = state
+        .db
+        .set_local_cli_tool_update_status(tool_path, "failed", Some(log))
+    {
+        log::warn!(
+            "Failed to persist failed status for local CLI '{}': {}",
+            tool_path,
+            err
+        );
+        // DB 写回失败时清空内存缓存，避免与 DB 中残留的 updating/uninstalling 状态长期分裂
+        let mut guard = state
+            .cli_scan_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        return;
+    }
+    patch_cli_scan_cache(&state.cli_scan_cache, tool_path, |cached| {
+        cached.update_status = Some("failed".to_string());
+        cached.update_log = Some(log.to_string());
+    });
+}
+
 fn build_cli_for_manager(bin: String, manager: &PackageManager) -> ClaudeCli {
-    let mut cli = ClaudeCli::new(bin);
-    match manager {
-        PackageManager::Brew => {
-            cli = cli.env_var("HOMEBREW_NO_EMOJI", "1");
-        }
-        _ => {}
+    let mut cli = ClaudeCli::new(bin).env_var("NO_COLOR", "1");
+    if *manager == PackageManager::Brew {
+        cli = cli.env_var("HOMEBREW_NO_EMOJI", "1");
     }
     cli
 }
@@ -907,6 +1089,7 @@ pub async fn uninstall_local_cli_tool(
     tool_path: String,
 ) -> Result<String, String> {
     let _operation = state.local_cli_operation.lock().await;
+    state.local_cli_generation.fetch_add(1, Ordering::SeqCst);
     let row = state
         .db
         .get_local_cli_tool(&tool_path)
@@ -949,43 +1132,32 @@ pub async fn uninstall_local_cli_tool(
                         "{}\n\n卸载命令返回成功，但入口文件仍然存在: {}",
                         log, detected_path
                     );
-                    state
-                        .db
-                        .set_local_cli_tool_update_status(&tool_path, "failed", Some(&msg))
-                        .map_err(|e| e.to_string())?;
+                    record_local_cli_failure(&state, &tool_path, &msg);
                     return Err(msg);
                 }
                 state
                     .db
                     .delete_local_cli_tool(&tool_path)
                     .map_err(|e| e.to_string())?;
-                clear_cli_scan_cache(&state.cli_scan_cache);
+                remove_from_cli_scan_cache(&state.cli_scan_cache, &tool_path);
                 Ok(log)
             } else {
                 let log = non_empty_log_or_default(
                     raw_log,
                     format!("{} 卸载命令执行失败，但没有返回可显示日志", display_id),
                 );
-                state
-                    .db
-                    .set_local_cli_tool_update_status(&tool_path, "failed", Some(&log))
-                    .map_err(|e| e.to_string())?;
+                record_local_cli_failure(&state, &tool_path, &log);
                 Err(log)
             }
         }
         Ok(Err(e)) => {
             let msg = e.to_string();
-            state
-                .db
-                .set_local_cli_tool_update_status(&tool_path, "failed", Some(&msg))
-                .map_err(|e| e.to_string())?;
+            record_local_cli_failure(&state, &tool_path, &msg);
             Err(msg)
         }
         Err(e) => {
             let msg = e.to_string();
-            let _ = state
-                .db
-                .set_local_cli_tool_update_status(&tool_path, "failed", Some(&msg));
+            record_local_cli_failure(&state, &tool_path, &msg);
             Err(msg)
         }
     }
@@ -1106,6 +1278,22 @@ pub async fn fetch_local_cli_descriptions(
         }
     }
 
+    if !results.is_empty() {
+        let desc_map: std::collections::HashMap<&str, &str> = results
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.as_str()))
+            .collect();
+        if let Ok(mut guard) = state.cli_scan_cache.write() {
+            if let Some(cache) = guard.as_mut() {
+                for tool in &mut cache.tools {
+                    if let Some(&desc) = desc_map.get(tool.detected_path.as_str()) {
+                        tool.description = Some(desc.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     Ok(results)
 }
 
@@ -1175,6 +1363,7 @@ mod tests {
         let cache = std::sync::RwLock::new(Some(crate::commands::CliScanCache {
             tools: vec![stale_tool],
             scanned_at: Instant::now(),
+            is_stale_snapshot: false,
         }));
 
         clear_cli_scan_cache(&cache);
@@ -1196,6 +1385,8 @@ mod tests {
             update_log: None,
             package_name: Some("old-package".to_string()),
             description: Some("Old description".to_string()),
+            binary_mtime: None,
+            binary_size: None,
         };
 
         let mut tool = LocalCliTool::new("new-id", "/usr/bin/tool", PackageManager::Pnpm);
@@ -1204,7 +1395,33 @@ mod tests {
         tool.package_name = Some("new-package".to_string());
         tool.description = Some("Old description".to_string());
 
-        assert!(local_cli_cache_needs_refresh(&tool, &row));
+        assert!(local_cli_cache_needs_refresh(&tool, &row, None, None));
+
+        // 存量 Native CLI 记录缺少 binary_mtime/binary_size 时必须触发回填刷新
+        let mut native_tool =
+            LocalCliTool::new("claude", "/usr/bin/claude", PackageManager::Native);
+        native_tool.current_version = Some("1.0.0".to_string());
+        let native_row = LocalCliToolRow {
+            id: "claude".to_string(),
+            detected_path: "/usr/bin/claude".to_string(),
+            manager: "native".to_string(),
+            current_version: Some("1.0.0".to_string()),
+            latest_version: None,
+            update_available: false,
+            last_checked: None,
+            update_status: None,
+            update_log: None,
+            package_name: None,
+            description: None,
+            binary_mtime: None,
+            binary_size: None,
+        };
+        assert!(local_cli_cache_needs_refresh(
+            &native_tool,
+            &native_row,
+            Some(1700000000),
+            Some(42_000),
+        ));
     }
 
     #[test]
@@ -1221,6 +1438,8 @@ mod tests {
             update_log: None,
             package_name: Some("wrong-package".to_string()),
             description: None,
+            binary_mtime: None,
+            binary_size: None,
         };
 
         let mut tool = LocalCliTool::new(
@@ -1252,6 +1471,8 @@ mod tests {
             update_log: Some("Requirement already satisfied: wheel".to_string()),
             package_name: Some("wheel".to_string()),
             description: None,
+            binary_mtime: None,
+            binary_size: None,
         };
 
         let mut tool = LocalCliTool::new(

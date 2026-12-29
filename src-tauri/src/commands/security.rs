@@ -1,13 +1,49 @@
 use crate::commands::{clamp_scan_parallelism, scan_thread_pool, AppState};
 use crate::i18n::validate_locale;
-use crate::models::security::{SecurityLevel, SecurityReport, SkillScanResult};
+use crate::models::security::{
+    SecurityLevel, SecurityReport, SecurityReportMetadata, SkillScanResult,
+};
 use crate::models::Skill;
 use crate::security::{scan_directory, ScanOptions};
 use anyhow::Result;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
+
+const SCAN_ENGINE_SCHEMA_VERSION: &str = "v2";
+
+/// 计算增量扫描缓存键：应用与引擎版本 + 默认策略指纹 + 规则包哈希 + 语言区域 + 目录内容清单
+fn compute_scan_cache_key(identity: &BTreeMap<String, String>, locale: &str) -> String {
+    let policy_fp = crate::security::policy::ScanPolicy::builtin_default_fingerprint();
+    let rule_hash = crate::security::builtin_rule_pack_hash();
+    let mut hasher = Sha256::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(SCAN_ENGINE_SCHEMA_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(policy_fp.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rule_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(locale.as_bytes());
+    for (rel, file_hash) in identity {
+        hasher.update(b"\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"=");
+        hasher.update(file_hash.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())[..32].to_string()
+}
+
+fn attach_scan_cache_key(report: &mut SecurityReport, cache_key: String) {
+    report
+        .metadata
+        .get_or_insert_with(SecurityReportMetadata::default)
+        .scan_cache_key = Some(cache_key);
+}
 
 fn persist_skill_scan_report(
     db: &crate::services::Database,
@@ -28,14 +64,14 @@ pub async fn scan_all_installed_skills(
     scan_parallelism: Option<usize>,
 ) -> Result<Vec<SkillScanResult>, String> {
     let locale = validate_locale(&locale).to_string();
+    let _skills_write = state.skills_rwlock.write().await;
     let skill_manager = Arc::clone(&state.skill_manager);
 
     let parallelism = clamp_scan_parallelism(scan_parallelism);
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        let manager = skill_manager.blocking_lock();
-        let installed = manager
-            .get_installed_skills()
+        let installed = skill_manager
+            .get_installed_skills_cached()
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|s| s.installed && s.local_path.is_some())
@@ -80,7 +116,30 @@ fn scan_installed_skills_blocking(
                         return None;
                     }
                 };
-                let report = match scan_directory(
+                let cache_key = compute_scan_cache_key(&identity, &locale_owned);
+                if let Some(existing) = skill.security_report.as_ref().filter(|r| !r.partial_scan) {
+                    let cached_key = existing
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.scan_cache_key.as_deref());
+                    if cached_key == Some(cache_key.as_str()) {
+                        return Some((
+                            index,
+                            SkillScanResult {
+                                skill_id: skill.id.clone(),
+                                skill_name: skill.name.clone(),
+                                score: existing.score,
+                                level: existing.level.as_str().to_string(),
+                                scanned_at: skill
+                                    .scanned_at
+                                    .map(|d| d.to_rfc3339())
+                                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+                                report: existing.clone(),
+                            },
+                        ));
+                    }
+                }
+                let mut report = match scan_directory(
                     path.to_str().unwrap_or(""),
                     &skill.id,
                     &locale_owned,
@@ -97,7 +156,8 @@ fn scan_installed_skills_blocking(
                 };
 
                 // 出站前剥离 scanned_files（前端不读，仅徒增 DB / IPC 体积）
-                let report = report.without_scanned_file_list();
+                report = report.without_scanned_file_list();
+                attach_scan_cache_key(&mut report, cache_key);
 
                 if crate::services::content_manifest::manifest(&path)
                     .ok()
@@ -150,14 +210,12 @@ pub async fn scan_installed_skill(
 ) -> Result<SkillScanResult, String> {
     let locale = validate_locale(&locale).to_string();
     let db = state.db.clone();
+    let _skills_read = state.skills_rwlock.read().await;
+    let _skill_guard = state.skill_op_locks.lock(&skill_id).await;
 
-    let manager = Arc::clone(&state.skill_manager);
-    tokio::task::spawn_blocking(move || {
-        let _guard = manager.blocking_lock();
-        scan_installed_skill_blocking(db, &skill_id, &locale)
-    })
-    .await
-    .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
+    tokio::task::spawn_blocking(move || scan_installed_skill_blocking(db, &skill_id, &locale))
+        .await
+        .map_err(|e| format!("[TASK_JOIN_ERROR] {e}"))?
 }
 
 /// `scan_installed_skill` 的同步主体，必须在阻塞线程上运行。
@@ -167,10 +225,8 @@ fn scan_installed_skill_blocking(
     locale: &str,
 ) -> Result<SkillScanResult, String> {
     let skill = db
-        .get_skills()
+        .get_skill_by_id(skill_id)
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|s| s.id == skill_id)
         .ok_or_else(|| "[SKILL_NOT_FOUND] Skill not found".to_string())?;
 
     if !skill.installed || skill.local_path.is_none() {
@@ -187,7 +243,8 @@ fn scan_installed_skill_blocking(
     }
 
     let identity = crate::services::content_manifest::manifest(&path).map_err(|e| e.to_string())?;
-    let report = scan_directory(
+    let cache_key = compute_scan_cache_key(&identity, locale);
+    let mut report = scan_directory(
         path.to_str().unwrap_or(""),
         &skill.id,
         locale,
@@ -199,6 +256,7 @@ fn scan_installed_skill_blocking(
     .map_err(|e| e.to_string())?
     // 出站前剥离 scanned_files（前端不读，仅徒增 DB / IPC 体积）
     .without_scanned_file_list();
+    attach_scan_cache_key(&mut report, cache_key);
 
     if crate::services::content_manifest::manifest(&path)
         .ok()
@@ -263,11 +321,11 @@ pub async fn get_scan_results(state: State<'_, AppState>) -> Result<Vec<SkillSca
 }
 
 fn collect_scan_results(db: &crate::services::Database) -> Result<Vec<SkillScanResult>, String> {
-    let skills = db.get_skills().map_err(|e| e.to_string())?;
+    let skills = db.get_installed_skills_only().map_err(|e| e.to_string())?;
 
     let results: Vec<SkillScanResult> = skills
         .into_iter()
-        .filter(|s| s.installed && s.security_score.is_some())
+        .filter(|s| s.security_score.is_some())
         .map(|s| {
             let report = s.security_report.clone().unwrap_or_else(|| SecurityReport {
                 skill_id: s.id.clone(),
